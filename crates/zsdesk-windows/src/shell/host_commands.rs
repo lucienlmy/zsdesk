@@ -8,6 +8,8 @@ pub(super) const START: u32 = TAB + 2;
 pub(super) const TASKBAR: u32 = TAB + 3;
 const LOCAL_PIN:u32=TAB+4;
 const MARK_COLOR:u32=TAB+5;
+const QUICK_PIN:u32=TAB+6;
+const QUICK_UNPIN:u32=TAB+7;
 pub(super) fn action(id: u32) -> Option<MenuOutcome> {
     Some(match id {
         TAB => MenuOutcome::NewTabHere,
@@ -16,6 +18,8 @@ pub(super) fn action(id: u32) -> Option<MenuOutcome> {
         TASKBAR => MenuOutcome::PinTaskbar,
         LOCAL_PIN=>MenuOutcome::ToggleFolderPin,
         MARK_COLOR=>MenuOutcome::MarkColor,
+        QUICK_PIN=>MenuOutcome::PinQuickAccess,
+        QUICK_UNPIN=>MenuOutcome::UnpinQuickAccess,
         _ => return None,
     })
 }
@@ -27,6 +31,8 @@ pub(super) fn canonical(id: u32) -> Option<&'static str> {
         TASKBAR => "taskbarpin",
         LOCAL_PIN=>"zsdesk-folder-pin",
         MARK_COLOR=>"zsdesk-color",
+        QUICK_PIN=>"pintohome",
+        QUICK_UNPIN=>"unpinfromhome",
         _ => return None,
     })
 }
@@ -48,11 +54,12 @@ pub(super) fn normalize(
     folder: bool,
     exe: bool,
     options: &ContextMenuOptions,
+    pinned: Option<bool>,
 ) -> Result<()> {
     if menu.background || menu.recycle_bin || menu.recycle_contents || (!folder && !exe) {
         return Ok(());
     }
-    let mut have = [false; 6];
+    let mut have = [false; 8];
     let mut insert = 0;
     let count = unsafe { GetMenuItemCount(Some(menu.hmenu)) }.max(0);
     for i in (0..count).rev() {
@@ -64,6 +71,12 @@ pub(super) fn normalize(
             continue;
         };
         let v = verb.to_ascii_lowercase();
+        // The normal folder menu can report "pintohome" even for a pinned
+        // item. Use one explicit action based on the collection's real state.
+        if folder && pinned.is_some() && matches!(v.as_str(),"pintohome"|"unpinfromhome"|"windows.pintohome"|"windows.unpinfromhome") {
+            unsafe { DeleteMenu(menu.hmenu, i as u32, MF_BYPOSITION) }?;
+            continue;
+        }
         if exe
             && matches!(
                 v.as_str(),
@@ -99,6 +112,8 @@ pub(super) fn normalize(
         (TASKBAR, "固定到任务栏…", exe),
         (LOCAL_PIN,if options.pin_folder==Some(true){"取消置顶文件夹"}else{"置顶文件夹"},folder&&options.pin_folder.is_some()),
         (MARK_COLOR,"设置颜色标签…",folder&&options.mark_color),
+        (QUICK_PIN,"固定到快速访问",folder&&pinned==Some(false)),
+        (QUICK_UNPIN,"从快速访问取消固定",folder&&pinned==Some(true)),
     ]
     .into_iter()
     .enumerate()

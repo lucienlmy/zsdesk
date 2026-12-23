@@ -13,6 +13,7 @@ use zsdesk_windows::shell::pidl;
 pub(super) struct Target {
     pub id: Vec<u8>,
     pub point: POINT,
+    pub node: isize,
 }
 pub(super) fn resolve(
     view: HWND,
@@ -48,6 +49,7 @@ pub(super) fn resolve(
             return Some(Target {
                 id: pidl::item_pidl(&item)?,
                 point: p,
+                node:0,
             });
         };
         let mut pt = screen;
@@ -106,6 +108,7 @@ pub(super) fn resolve(
                     return Some(Target {
                         id: pidl::item_pidl(&item)?,
                         point: screen,
+                        node,
                     });
                 }
             }
@@ -120,6 +123,7 @@ pub(super) fn resolve(
                 return Some(Target {
                     id: pidl::item_pidl(&item)?,
                     point: screen,
+                    node,
                 });
             }
             item = tree.GetNextItem(&item, NSTCGNI_NEXTVISIBLE).ok()?;

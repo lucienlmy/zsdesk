@@ -353,7 +353,6 @@ pub(super) fn poll(owner:HWND){
         },
         Some(Ok(MenuOutcome::QuickAccessChanged)) => {
             super::post(owner, zsdesk_windows::shell::WM_QUICK_ACCESS_CHANGED, 0, 0);
-            super::pane_input::post(owner, identity, super::pane_input::Intent::Action(Command::Refresh.id() as usize));
         }
         Some(Ok(MenuOutcome::RevealResult)) if valid && session.pidls.len() == 1 => {
             let path = file_transfer::paths_from_pidls(&session.pidls).ok().and_then(|mut paths| paths.pop());

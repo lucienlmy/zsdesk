@@ -207,6 +207,7 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
     };
     // A secondary launcher (including Listary) forwards before reading a
     // potentially large session. The actual profile owner initializes it once.
+    crate::profile_sync::apply_pending(&profile);
     crate::language::initialize_profile(&profile);
     // COM's first STA must outlive the other STAs. The host pumps messages
     // until every component has released its Shell/Office interfaces.

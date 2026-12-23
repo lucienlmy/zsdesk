@@ -200,6 +200,7 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.reuse_folder_tabs=saved.ui.reuse_folder_tabs;
         next.ui.limit_folder_tabs=saved.ui.limit_folder_tabs;
         next.ui.auto_name_width=saved.ui.auto_name_width;
+        next.ui.manual_name_widths.clone_from(&saved.ui.manual_name_widths);
         next.ui.quick_sort_bar=saved.ui.quick_sort_bar;
         next.ui.media_resolution=saved.ui.media_resolution;
         next.ui.folder_pin_bar=saved.ui.folder_pin_bar;
@@ -601,6 +602,16 @@ fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
         fs::create_dir(&selected)?;save_profile_location(&home,Some(&selected))?;
         assert_eq!(default_profile(&home,None),selected.join("explorer-session.json"));
         assert_eq!(default_profile(&home,Some(root.join("data"))),root.join("data/explorer-session.json"));
+        fs::write(root.join("portable.flag"),[])?;
+        let profile=profile_for_install_dir(&root);
+        assert_eq!(profile,root.join("data/explorer-session.json"));
+        let mut sample=ExplorerSession::default();sample.ui.ctrl_click_folder_tab=true;
+        save(&profile,&sample)?;
+        let moved=root.join("move");fs::create_dir(&moved)?;
+        fs::rename(root.join("data"),moved.join("data"))?;
+        fs::rename(root.join("portable.flag"),moved.join("portable.flag"))?;
+        assert!(load(&profile_for_install_dir(&moved))?.ui.ctrl_click_folder_tab);
+        assert_eq!(default_profile(&home,portable_dir_at(&root)),selected.join("explorer-session.json"));
         fs::write(selected.join("explorer-session.json"),"invalid")?;
         assert!(save_profile_location(&home,Some(&selected)).is_err());
         save_profile_location(&home,None)?;

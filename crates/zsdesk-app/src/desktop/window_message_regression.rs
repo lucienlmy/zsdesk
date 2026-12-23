@@ -142,10 +142,23 @@ fn management(host:&OwnedHost)->Result<serde_json::Value>{
         MenuItemSpec::Submenu{menu,..}=>ids(menu,out),_=>{}
     }}}
     let mut commands=Vec::new();ids(&spec,&mut commands);
-    for id in ["paste","folder-system-menu","rename","delete","lock","collapse","new-folder-fence","new-tab-folder","icons-large","theme-dark","autostart","select-none"]{
+    for id in ["paste","folder-system-menu","rename","delete","lock","collapse","new-folder-fence","new-tab-folder","icons-large","theme-dark","autostart","select-none","fence-open-default","fence-open-inside","fence-open-outside"]{
         ensure!(commands.iter().any(|command|command==id),"management command missing: {id}");
     }
     ensure!(spec.items.iter().any(|item|matches!(item,MenuItemSpec::Submenu{label,..}if label=="所选项目")),"selected-item management submenu missing");
+    with_host(|state|{
+        state.menu_command(Some(1),"fence-open-outside",point);
+        assert!(!state.config.fence(1).unwrap().opens_inside(true,false));
+        assert!(state.config.fence(2).unwrap().opens_inside(true,false));
+        state.save_now();
+        let read=host::load_config(&state.config_path).unwrap();
+        assert_eq!(read.fence(1).unwrap().browse_inside,Some(false));
+        state.menu_command(Some(1),"fence-open-inside",point);
+        assert!(state.config.fence(1).unwrap().opens_inside(false,false));
+        assert!(!state.config.fence(1).unwrap().opens_inside(true,true));
+        state.menu_command(Some(1),"fence-open-default",point);
+        assert_eq!(state.config.fence(1).unwrap().browse_inside,None);
+    });
     let deferred=with_host(|state|state.menu_command(Some(1),"folder-system-menu",point)).context("background command routing")?;
     ensure!(matches!(deferred,After::FolderSystemMenu{fence:1,..}),"folder system menu did not use its explicit route");
     let pasted=with_host(|state|state.menu_command(Some(1),"paste",point)).context("paste command routing")?;
@@ -208,6 +221,31 @@ fn verify_rename(root:&Path,host:&OwnedHost)->Result<()>{
     let item=root.join("模型.v2");fs::create_dir_all(&item)?;
     let entry=desktop::entry_from_parsing_name(&item.to_string_lossy()).context("fixture PIDL")?;
     let key=entry.key.clone();
+    with_host(|h|{
+        let f=h.config.fence_mut(1).unwrap();
+        f.view=FenceView::List;f.placement.width=180;f.collapsed=true;
+        h.fences[0].entries=vec![entry.clone()];
+        h.fences[0].peek=false;
+        h.peek(1,true);
+    });
+    let narrow=start(fence::RenameTarget::Item(key.clone()))?;
+    let value="工程项目第十二期计量报表（最新）-2026-12-23-A".repeat(4);
+    for unit in value.encode_utf16(){
+        unsafe{SendMessageW(narrow,WM_CHAR,Some(WPARAM(unit as usize)),Some(LPARAM(1)));}
+    }
+    pump(30);
+    let mut editor=windows::Win32::Foundation::RECT::default();unsafe{GetWindowRect(narrow,&mut editor)?;}
+    let frame=with_host(|h|h.fences[0].window_rect()).unwrap();
+    let lines=unsafe{SendMessageW(narrow,windows::Win32::UI::Controls::EM_GETLINECOUNT,None,None)}.0;
+    let first=unsafe{SendMessageW(narrow,windows::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE,None,None)}.0;
+    ensure!(window_text(narrow)==value,"typed text was lost");
+    ensure!(editor.right-editor.left>frame.right-frame.left && lines>1 && first==0,"narrow rename did not expand or wrap: edit={editor:?} fence={frame:?} lines={lines} first={first}");
+    let work=host::monitor_from_point(POINT{x:editor.left,y:editor.top}).work;
+    ensure!(editor.left>=work.left&&editor.top>=work.top&&editor.right<=work.right&&editor.bottom<=work.bottom,"rename outside monitor");
+    ensure!(with_host(|h|h.fences[0].peek)==Some(true),"hover preview collapsed while typing");
+    println!("Narrow list rename: chars={} lines={lines} editor={editor:?}",value.chars().count());
+    unsafe{SendMessageW(narrow,WM_KEYDOWN,Some(WPARAM(VK_ESCAPE.0 as usize)),None);}
+    pump(20);ensure!(item.is_dir(),"Escape changed folder");
     with_host(|h|{h.config.fence_mut(1).unwrap().view=FenceView::Icons;h.fences[0].entries=vec![entry];});
     let edit=start(fence::RenameTarget::Item(key))?;
     let selected=unsafe{SendMessageW(edit,windows::Win32::UI::Controls::EM_GETSEL,None,None)}.0;

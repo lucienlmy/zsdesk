@@ -26,6 +26,13 @@ impl ChangeNotify {
             | SHCNE_SERVERDISCONNECT.0;
         Self::register_events(hwnd, message, folders, recursive, events as i32)
     }
+    /// Quick access shows folders. Icon cache and drive broadcasts cannot
+    /// change this collection and may run repeatedly as Shell icons load.
+    pub(super) fn quick_access(hwnd:HWND,message:u32,folder:Vec<u8>)->Option<Self>{
+        let events=SHCNE_CREATE.0|SHCNE_DELETE.0|SHCNE_MKDIR.0|SHCNE_RMDIR.0|SHCNE_RENAMEITEM.0|
+            SHCNE_RENAMEFOLDER.0|SHCNE_UPDATEDIR.0|SHCNE_UPDATEITEM.0;
+        Self::register_events(hwnd,message,&[folder],false,events as i32)
+    }
     pub fn renames(hwnd: HWND, message: u32, folder: Vec<u8>) -> Option<Self> {
         Self::register_events(hwnd, message, &[folder], false, (SHCNE_RENAMEITEM.0 | SHCNE_RENAMEFOLDER.0) as i32)
     }
@@ -63,13 +70,17 @@ impl Change {
 }
 
 /// Decodes and releases a notification message (`wParam`/`lParam` from the posted message).
-pub fn read_change(wp: WPARAM, lp: LPARAM) -> Change {
+pub fn read_change(wp: WPARAM, lp: LPARAM) -> Change {decode_change(wp,lp,true)}
+/// A collection notification only needs the mask. Parsing Shell names here can
+/// trigger further namespace work (and notifications) during the update.
+pub fn take_event(wp:WPARAM,lp:LPARAM)->u32{decode_change(wp,lp,false).event}
+fn decode_change(wp:WPARAM,lp:LPARAM,paths:bool)->Change{
     let mut pidls: *mut *mut ITEMIDLIST = std::ptr::null_mut();
     let mut event = 0i32;
     let lock = unsafe { SHChangeNotification_Lock(HANDLE(wp.0 as *mut _), lp.0 as u32, Some(&mut pidls), Some(&mut event)) };
     let mut change = Change { event: event as u32, ..Default::default() };
     if !lock.is_invalid() && !lock.0.is_null() {
-        if !pidls.is_null() {
+        if paths && !pidls.is_null() {
             let name = |p: *mut ITEMIDLIST| -> Option<String> {
                 if p.is_null() { return None; }
                 let text = unsafe { SHGetNameFromIDList(p, SIGDN_DESKTOPABSOLUTEPARSING).ok()? };

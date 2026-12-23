@@ -18,6 +18,12 @@ use zsdesk_windows::shell::{
 #[path = "tree_target.rs"]
 mod tree_target;
 use tree_target::Target;
+#[cfg(test)]
+pub(super) fn test_active(owner:HWND)->bool{MENUS.with(|m|m.borrow().contains_key(&(owner.0 as isize)))}
+#[cfg(test)]
+pub(super) fn probe_item(view:HWND,tree:&INameSpaceTreeControl,pt:POINT)->Option<Vec<u8>> {
+    tree_target::resolve(view,tree,Some(pt)).map(|t|t.id)
+}
 const HOOK: usize = 0x5ac107;
 pub(super) const TIMER: usize = 0x5ac108;
 struct Pending {
@@ -31,6 +37,31 @@ struct Pending {
 thread_local! {
  static PRESSED:RefCell<HashMap<isize,Target>>=RefCell::new(HashMap::new());
  static MENUS:RefCell<HashMap<isize,Pending>>=RefCell::new(HashMap::new());
+}
+impl WindowState {
+    pub(super) fn pin_current_folder(&mut self) {
+        let Some(path)=self.current_location().as_path().map(Path::to_owned) else {
+            self.show_message(zsdesk_core::i18n::text("请选择一个可用的文件夹").into());return;
+        };
+        self.change_quick_pin(path,true);
+    }
+    pub(super) fn change_quick_pin(&mut self,path:PathBuf,pin:bool){
+        let Some(identity)=self.identity_for_source(self.browser_source)else{return;};
+        let target=self.hwnd.0 as isize;
+        let result=std::thread::Builder::new().name("zsdesk-quick-access".into()).spawn(move||{
+            let result=crate::quick_access::sta(||crate::quick_access::set(&path,pin));
+            let owner=HWND(target as *mut _);
+            let text=match result{
+                Ok(())=>{
+                    post(owner,zsdesk_windows::shell::WM_QUICK_ACCESS_CHANGED,0,0);
+                    zsdesk_core::i18n::text(if pin{"已固定到快速访问"}else{"已从快速访问取消固定"}).to_owned()
+                }
+                Err(error)=>error.to_string(),
+            };
+            pane_input::post(owner,identity,pane_input::Intent::TransferMessage(text));
+        });
+        if let Err(error)=result{self.show_message(error.to_string());}
+    }
 }
 const PIN_PREF: &str = "quick-access-custom-order.json";
 pub(super) fn custom_order(profile: &Path) -> bool {
@@ -91,9 +122,6 @@ fn source(
     }
     let settings = crate::context_preferences::current(&state.config_path)
         .unwrap_or_else(|| state.session.ui.context_menu.clone());
-    if !crate::context_preferences::modern(&settings) {
-        return None;
-    }
     let identity = state.identity_for_source(state.browser_source)?;
     let (tree, control) = state.tree.as_ref()?.menu_control()?;
     if tree != view {
@@ -102,7 +130,7 @@ fn source(
     let mut options = crate::context_preferences::native(&settings);
     // A tree item has no file-view selection. Shell must own cut, copy and delete.
     options.quick_first = false;
-    options.drawn = true;
+    options.drawn = options.modern;
     Some((control, identity, options))
 }
 fn lpoint(lp: LPARAM) -> POINT {
@@ -177,7 +205,8 @@ unsafe extern "system" fn procedure(
         PRESSED.with(|p| p.borrow_mut().insert(key, hit));
         return LRESULT(0);
     }
-    if earlier.as_ref().is_some_and(|x| x.id != hit.id) {
+    if earlier.as_ref().is_some_and(|x| x.node!=hit.node || (x.id!=hit.id &&
+        !zsdesk_windows::shell::menu::same_item_identities(std::slice::from_ref(&x.id),std::slice::from_ref(&hit.id)))) {
         return LRESULT(0);
     }
     if let Err(e) = start(owner, w, identity, options, hit, keyboard) {

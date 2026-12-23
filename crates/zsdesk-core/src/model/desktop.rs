@@ -110,6 +110,9 @@ pub struct Fence {
     #[serde(default)] pub auto_released: bool,
     /// 文件夹格子当前浏览的子目录（None 表示根目录）。
     #[serde(default)] pub browse: Option<PathBuf>,
+    /// None inherits the global behavior, including profiles created before per-fence options.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub browse_inside: Option<bool>,
     /// 标签组：同组格子共用一个位置，作为标签显示在同一个标题栏。0 表示独立格子。
     /// 组内标签顺序即它们在 `DesktopConfig::fences` 中的顺序。
     #[serde(default)] pub group: u64,
@@ -121,12 +124,15 @@ impl Fence {
     pub fn new(id: u64, title: impl Into<String>, source: FenceSource, placement: Placement) -> Self {
         let sort = if source == FenceSource::Desktop { FenceSort::Manual } else { FenceSort::Name };
         Self { id, title: title.into(), source, placement, collapsed: false, locked: false, view: FenceView::Icons,
-            icon_size: IconSize::Medium, sort, descending: false, members: Vec::new(), rule: None, catch_all: false, auto_released:false, browse: None,
+            icon_size: IconSize::Medium, sort, descending: false, members: Vec::new(), rule: None, catch_all: false, auto_released:false, browse: None, browse_inside:None,
             group: 0, tab_active: false }
     }
     /// An inactive tab: its window stays hidden behind the group's active tab.
     pub fn is_hidden_tab(&self) -> bool { self.group != 0 && !self.tab_active }
     pub fn is_desktop(&self) -> bool { self.source == FenceSource::Desktop }
+    pub fn opens_inside(&self, global:bool, force_external:bool)->bool {
+        !self.is_desktop() && !force_external && self.browse_inside.unwrap_or(global)
+    }
     pub fn folder(&self) -> Option<&PathBuf> {
         match &self.source { FenceSource::Folder { root } => Some(self.browse.as_ref().unwrap_or(root)), _ => None }
     }

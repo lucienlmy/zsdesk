@@ -81,7 +81,22 @@ pub fn restore_view_layout(shell:&IShellView,state:&ShellViewState) {
 }
 
 impl ExplorerBrowserHost {
-    /// Visible columns of the current view and the DPI of their widths.
+    pub fn name_width(&self)->Option<(u32,u32)> {
+        if self.view_mode()?.0!=windows::Win32::UI::Shell::FVM_DETAILS.0{return None;}
+        let shell=unsafe{self.current_view()}.ok()?;
+        let manager=shell.cast::<IColumnManager>().ok()?;
+        let width=column_info(&manager,&super::commands::PKEY_NAME)?.uWidth;
+        (1..=MAX_COLUMN_WIDTH).contains(&width).then(||(width,view_dpi(&shell)))
+    }
+    pub fn apply_name_width(&self,width:u32,source_dpi:u32)->bool{
+        let Some((current,dpi))=self.name_width()else{return false;};
+        let Some(width)=scaled_column_width(width,source_dpi,dpi)else{return false;};
+        if current==width{return true;}
+        let Ok(shell)=(unsafe{self.current_view()})else{return false;};
+        let Ok(manager)=shell.cast::<IColumnManager>()else{return false;};
+        let info=CM_COLUMNINFO{cbSize:std::mem::size_of::<CM_COLUMNINFO>()as u32,dwMask:CM_MASK_WIDTH.0 as u32,uWidth:width,..Default::default()};
+        unsafe{manager.SetColumnInfo(&super::commands::PKEY_NAME,&info)}.is_ok()
+    }
     /// Measure displayed names only after navigation has settled. Bound work
     /// for large folders and leave room for the other visible detail columns.
     pub fn fit_name_column(&self,font:windows::Win32::Graphics::Gdi::HFONT){
@@ -331,14 +346,14 @@ fn view_dpi(shell:&IShellView)->u32 {
 fn fitted_name_width(text:u32,client:u32,dpi:u32)->u32{
     let dip=|value:u32|value*dpi.clamp(96,768)/96;
     let max=(client.saturating_mul(2)/3).max(dip(96)).min(client).max(1);
-    text.saturating_add(dip(46)).clamp(dip(128).min(max),max)
+    text.saturating_add(dip(72)).clamp(dip(180).min(max),max)
 }
 #[test]
 fn automatic_width_is_dpi_aware_and_leaves_space_for_details(){
-    assert_eq!(fitted_name_width(24,900,96),128);
-    assert_eq!(fitted_name_width(24,1800,192),256);
+    assert_eq!(fitted_name_width(24,900,96),180);
+    assert_eq!(fitted_name_width(24,1800,192),360);
     assert_eq!(fitted_name_width(4500,900,96),600);
-    assert_eq!(fitted_name_width(160,900,96),206);
+    assert_eq!(fitted_name_width(160,900,96),232);
 }
 fn scaled_column_width(width:u32,source_dpi:u32,target_dpi:u32)->Option<u32> {
     if !(1..=MAX_COLUMN_WIDTH).contains(&width) || !(48..=960).contains(&target_dpi) {return None;}

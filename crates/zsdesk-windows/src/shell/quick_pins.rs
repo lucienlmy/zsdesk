@@ -36,7 +36,7 @@ pub(super) struct Pins {
     drag: Cell<isize>,
     attempts: Cell<u8>,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Row {
     node: isize,
     param: isize,
@@ -293,8 +293,10 @@ impl Pins {
         if pins.len() < records.len() && left < 5 {
             retry();
         }
-        *self.rows.borrow_mut() = pins;
-        let _ = unsafe { InvalidateRect(Some(w), None, false) };
+        if *self.rows.borrow()!=pins {
+            *self.rows.borrow_mut()=pins;
+            let _ = unsafe { InvalidateRect(Some(w), None, false) };
+        }
     }
     fn move_to(&self, w: HWND, from: isize, to: isize, after: bool) {
         let Some(path) = self.profile.borrow().clone() else {

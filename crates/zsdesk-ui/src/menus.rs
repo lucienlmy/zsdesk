@@ -222,6 +222,7 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
     buttons.push(submenu(zsdesk_core::i18n::text("自定义命令"), custom_commands_menu(&ui.command_bar)));
     group(zsdesk_core::i18n::text("布局"), "settings-layout", vec![
         entry(zsdesk_core::i18n::text("按文件名自动调整名称列宽"), "auto-name-width", true, ui.auto_name_width),
+        item(zsdesk_core::i18n::text("恢复当前文件夹的自动列宽"), "reset-name-width"),
         submenu(zsdesk_core::i18n::text("排序与文件夹标记"),vec![
             entry(zsdesk_core::i18n::text("命令栏显示快捷排序"),"quick-sort-bar",true,ui.quick_sort_bar),
             entry(zsdesk_core::i18n::text("图片与视频分辨率排序"),"media-resolution",true,ui.media_resolution),
@@ -268,6 +269,7 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
                 entry(zsdesk_core::i18n::text("现代（悬停箭头）"), "navigation-style-modern", true, ui.navigation_style == NavigationStyle::Modern),
             ]),
             MenuItemSpec::Separator,
+            item(zsdesk_core::i18n::text("将当前文件夹固定到快速访问"), "quick-access-add"),
             item(zsdesk_core::i18n::text("从快速访问移除…"), "quick-access-remove"),
             entry(zsdesk_core::i18n::text("展开到当前文件夹"), "navigation-auto-expand", true, ui.navigation_auto_expand.unwrap_or(false)),
             submenu(zsdesk_core::i18n::text("库"),vec![
@@ -405,7 +407,7 @@ pub fn interface_requires_dialog(choice:&str)->bool{matches!(choice,"folder-filt
 
 /// Settings entries that run an action instead of toggling a preference.
 pub fn interface_action(choice:&str)->bool{
-    matches!(choice,"system-text-size"|"search-rebuild-index"|"search-index-settings"|"search-engine-status"|"dual-pane"|"startup-restore"|"startup-this-pc"|"new-tab-this-pc"|"new-tab-current")||interface_requires_dialog(choice)
+    matches!(choice,"quick-access-add"|"reset-name-width"|"system-text-size"|"search-rebuild-index"|"search-index-settings"|"search-engine-status"|"dual-pane"|"startup-restore"|"startup-this-pc"|"new-tab-this-pc"|"new-tab-current")||interface_requires_dialog(choice)
         // Custom command management opens dialogs in the window host.
         ||choice.starts_with("custom-command-")
 }
@@ -613,6 +615,7 @@ pub fn app_menu_with_capabilities(state: AppMenuState, ui: &ExplorerUi, themed: 
         item(zsdesk_core::i18n::text("打开当前配置目录"),"profile-open"),
         item(zsdesk_core::i18n::text("选择默认配置目录…"),"profile-folder"),
         item(zsdesk_core::i18n::text("恢复默认配置目录"),"profile-default"),
+        item(zsdesk_core::i18n::text("WebDAV 同步…"),"webdav-sync"),
     ]));
     items.push(group(zsdesk_core::i18n::text("右键菜单"), "settings-context-menu",
         context_menu_settings_menu_for(&ui.context_menu, !state.modern_menu_unavailable).items));

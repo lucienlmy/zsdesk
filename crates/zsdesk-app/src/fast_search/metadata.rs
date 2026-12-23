@@ -93,16 +93,21 @@ impl Names {
     fn hash(name:&OsStr)->u64 {
         let mut hash=std::collections::hash_map::DefaultHasher::new();name.hash(&mut hash);hash.finish()
     }
+    fn bucket(name:&OsStr,size:usize)->usize{
+        ((u128::from(Self::hash(name))*size as u128)>>64) as usize
+    }
     fn reserve_slots(&mut self) -> Result<()> {
         let needed=self.len().checked_add(1).context("文件名索引超出容量")?;
         if needed <= self.slots.len()/4*3 {return Ok(());}
-        let size=(needed+needed.div_ceil(3)).next_power_of_two().max(16);
+        // A restored catalog can contain millions of names. Avoid rounding
+        // the first incremental table up to the next power of two.
+        let size=(needed+needed.div_ceil(2)).max(self.slots.len()*2).max(16);
         let mut slots=Vec::new();
         slots.try_reserve_exact(size)?;
         slots.resize(size,NONE);
         for id in 0..self.len() as u32 {
-            let mut at=Self::hash(&self.get(id)) as usize & (size-1);
-            while slots[at]!=NONE {at=(at+1)&(size-1);}
+            let mut at=Self::bucket(&self.get(id),size);
+            while slots[at]!=NONE {at=if at+1==size{0}else{at+1};}
             slots[at]=id;
         }
         self.slots=slots;
@@ -127,12 +132,12 @@ impl Names {
     }
     pub fn intern(&mut self,name:&OsStr)->Result<u32>{
         self.reserve_slots()?;
-        let mask=self.slots.len()-1;
-        let mut at=Self::hash(name) as usize & mask;
+        let size=self.slots.len();
+        let mut at=Self::bucket(name,size);
         while self.slots[at]!=NONE {
             let id=self.slots[at];
             if self.equals(id,name) {return Ok(id);}
-            at=(at+1)&mask;
+            at=if at+1==size{0}else{at+1};
         }
         let count=name.encode_wide().count();
         ensure!(count<=255&&!name.as_encoded_bytes().iter().any(|b|matches!(*b,0|47|92))&&name!="."&&name!="..","索引名称无效");
@@ -140,7 +145,7 @@ impl Names {
         ensure!(self.len()<MAX_ROWS && self.folded.len()+folded.len()<u32::MAX as usize,"文件名索引超出容量");
         reserve_column(&mut self.original_ends,1)?;reserve_column(&mut self.folded_starts,1)?;
         if self.folded.capacity()-self.folded.len()<folded.len(){
-            let growth=(self.folded.capacity()/8).clamp(4096,1024*1024);
+            let growth=(self.folded.capacity()/16).clamp(4096,1024*1024);
             self.folded.try_reserve_exact(folded.len().max(growth))?;
         }
         let id=self.len() as u32;self.push_original(name,&folded)?;
@@ -349,14 +354,24 @@ impl Index {
     pub fn invalidate_id(&mut self,id:u64){for row in self.rows_for_id(id){self.set_attributes(row,None,None);}}
     pub fn apply_exclusions(&mut self,enabled:bool){for row in 1..self.len(){self.flags[row]&=!EXCLUDED;if enabled&&self.flags[row]&DIRECTORY!=0&&excluded_name(self.names.folded(self.name[row])){self.flags[row]|=EXCLUDED;}}}
     pub fn compact(&mut self)->Result<()>{
+        self.compact_for_snapshot(false)
+    }
+    pub fn compact_for_snapshot(&mut self, still_scanning:bool)->Result<()>{
+        self.compact_columns()?;
+        // Lookups during a query use folded offsets, never the interning table.
+        // Keep the table only for an unfinished walk. intern() rebuilds it on demand.
+        if !still_scanning {self.names.slots=Vec::new();}
+        Ok(())
+    }
+    fn compact_columns(&mut self)->Result<()>{
         let end=self.len() as u32;
         let first_removed=(1..end).find(|row|!self.searchable(*row));
         // Most snapshots contain only live rows and names. Keep their existing
         // string pool instead of temporarily allocating a second full copy.
         if first_removed.is_none(){
-            let mut referenced=vec![false;self.names.len()];
-            for &name in &self.name{referenced[name as usize]=true;}
-            if referenced.into_iter().all(|used|used){
+            let mut referenced=vec![0u64;self.names.len().div_ceil(64)];
+            for &name in &self.name{referenced[name as usize/64]|=1u64<<(name%64);}
+            if referenced.iter().map(|word|word.count_ones() as usize).sum::<usize>()==self.names.len(){
                 self.name.shrink_to_fit();
                 self.shrink_columns();
                 return Ok(());
@@ -418,6 +433,17 @@ pub fn excluded_name(name:&str)->bool{matches!(name,".git"|".hg"|".svn"|"node_mo
         let distinct:std::collections::HashSet<_>=ids.iter().collect();assert_eq!(distinct.len(),words.len());
         let long="A".repeat(200);let id=names.intern(OsStr::new(&long)).unwrap();
         assert_eq!(&*names.get(id),OsStr::new(&long));assert!(names.originals.len()<200);
+    }
+    #[test]fn compact_tables_are_lazy_without_discarding_names(){
+        let mut index=Index::new(5,false);
+        let row=index.append(6,0,OsStr::new("File-甲.txt"),0).unwrap();
+        index.compact_for_snapshot(true).unwrap();
+        assert!(!index.names.slots.is_empty());
+        index.compact().unwrap();
+        assert!(index.names.slots.is_empty());
+        let name=index.name[row as usize];
+        assert_eq!(index.names.intern(OsStr::new("File-甲.txt")).unwrap(),name);
+        assert_eq!(index.names.len(),2);
     }
     #[test]fn incremental_changes_keep_compacted_memory_bounded(){
         for metadata in [false,true]{

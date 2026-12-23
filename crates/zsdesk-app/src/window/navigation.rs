@@ -197,6 +197,7 @@ impl WindowState {
     }
     pub(super) unsafe fn capture_active(&mut self) {
         if self.pending.is_some() {return;}
+        if self.name_drag.is_some(){self.finish_name_width();}
         let Some(id)=self.shown_tab else {return;};
         // A transient save/open picker does not persist the caller's views.
         if self.picker.is_some(){return;}
@@ -206,6 +207,7 @@ impl WindowState {
         if let Some(tab)=self.session.tabs.iter_mut().find(|t|t.id==id) {tab.view=snapshot;}
     }
     pub(super) unsafe fn request_navigation(&mut self,request:NavigationRequest) {
+        if self.name_drag.is_some(){self.finish_name_width();}
         if !self.background_pane{let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAV_TREE)};}
         self.selected_color=None;
         self.media.cancel();

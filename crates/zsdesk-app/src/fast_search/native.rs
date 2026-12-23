@@ -75,7 +75,7 @@ impl Store{
     }
     fn save_inner(&mut self,cancel:&impl Fn()->bool)->Result<()>{
         let Some(volumes)=self.volumes.as_mut()else{return Ok(());};let Some((development,metadata))=self.policy else{return Ok(());};
-        for volume in volumes.iter_mut(){ensure!(!cancel(),"快照保存已取消");volume.index.compact()?;}
+        for volume in volumes.iter_mut(){ensure!(!cancel(),"快照保存已取消");volume.index.compact_for_snapshot(!volume.pending_dirs.is_empty())?;}
         snapshot::save(&self.path,&snapshot::Policy{development,metadata},volumes,cancel)?;super::mapped::invalidate(&self.path);self.dirty=false;self.save_retry=None;self.last_save=Instant::now();Ok(())
     }
     fn prepare(&mut self,options:&SearchOptions,roots:Option<&[PathBuf]>,shared:&Shared,sender:&SyncSender<SearchEvent>,load_only:bool)->Result<()>{

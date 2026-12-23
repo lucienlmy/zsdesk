@@ -35,6 +35,23 @@ codegen-units = 1
 [profile.release.package.zsdesk-windows]
 opt-level = "z"
 
+# Keep external support libraries small. The search engine and its hot paths
+# retain their own optimization settings, as do the hashing and deflate loops.
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.blake3]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
 # Prefer small serializers and Win32 bindings without slowing the file scanner.
 [profile.release.package.zsdesk-core]
 opt-level = "z"

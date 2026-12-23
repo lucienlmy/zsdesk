@@ -997,6 +997,11 @@ impl WindowState {
         match choice.as_deref() {
             Some("new-tab") => unsafe { self.new_default_tab() },
             Some("new-window")=>self.new_window(),
+            Some("webdav-sync") if self.picker.is_none()=>{
+                if let Err(e)=self.try_save().map(|_|()).and_then(|_|crate::profile_sync::show(self.hwnd,&self.config_path)){
+                    self.show_message(e.to_string());
+                }
+            }
             Some("profile-open")=>{
                 if let Some(directory)=self.config_path.parent(){unsafe{self.new_tab(ShellLocation::Path(directory.to_path_buf()));}}
             },
@@ -1100,6 +1105,8 @@ impl WindowState {
             Some(id) if menus::apply_interface_setting(&mut self.session.ui.clone(), id) => self.apply_interface_choice(id),
             Some("file-colors")=>{if let Err(error)=self.colors_menu(){self.show_message(error.to_string());}},
             Some("folder-filter")=>self.edit_folder_filter(),
+            Some("reset-name-width")=>self.reset_name_width(),
+            Some("quick-access-add")=>self.pin_current_folder(),
             Some("quick-access-remove")=>{
                 if let Err(error)=self.remove_quick_access(){self.show_message(error.to_string());}
             }
@@ -1169,6 +1176,7 @@ impl WindowState {
         old.fast_move=ui.fast_move;
         old.fast_delete=ui.fast_delete;
         old.auto_name_width=ui.auto_name_width;
+        old.manual_name_widths.clone_from(&ui.manual_name_widths);
         old.quick_sort_bar=ui.quick_sort_bar;
         old.media_resolution=ui.media_resolution;
         old.folder_pin_bar=ui.folder_pin_bar;

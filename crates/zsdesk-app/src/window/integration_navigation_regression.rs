@@ -211,6 +211,9 @@ fn verify_source_modes_and_selection(output: &Path) -> Result<()> {
             state.session.ui.appearance.color_scheme = scheme;
             state.apply_theme();
             unsafe { state.focus_address(); }
+            // Force the exact idle-timer path while the palette is changing.
+            // The 1200 ms timer otherwise races only the last test case.
+            state.poll_folder_sizes();
             state.address_edit
         };
         pump(runner.hwnd, 40);
@@ -489,6 +492,25 @@ fn native_auto_name_width_and_tab_limit() -> Result<()> {
         let narrow=width(&short)?;
         let wide=width(&long)?;
         ensure!(wide>narrow+40,"Name column was not fitted: {narrow} -> {wide}");
+        let measured=width(&short)?;
+        let manual=measured+157;
+        {
+            let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+            let mut bounds=RECT::default();unsafe{GetWindowRect(state.view_hwnd,&mut bounds)?;}
+            state.name_column_press(&MSG{hwnd:state.view_hwnd,message:WM_LBUTTONDOWN,pt:POINT{x:bounds.left+measured as i32,y:bounds.top+8},..Default::default()});
+            ensure!(state.name_drag.is_some(),"missed header gesture");
+            let browser=state.browser.as_ref().unwrap();let (_,dpi)=browser.name_width().context("visible name width")?;
+            ensure!(browser.apply_name_width(manual,dpi),"could not widen name");
+            state.finish_name_width();
+            ensure!(storage::load(&state.config_path)?.ui.manual_name_widths.len()==1,"width not saved in shared profile");
+        }
+        ensure!(width(&long)?==wide,"manual width leaked into another folder");
+        ensure!(width(&short)?.abs_diff(manual)<=2,"delayed auto fit shrank user width");
+        runner.slot.borrow_mut().as_mut().unwrap().reset_name_width();
+        pump(runner.hwnd,300);
+        go(&runner,&long)?;
+        ensure!(width(&short)?.abs_diff(measured)<=2,"reset did not restore fitting");
+        println!("Name width persisted: {measured} -> {manual} -> {measured}");
         super::interaction_regression::side_tab_controls(&runner.slot,runner.hwnd)?;
         let mut slot=runner.slot.borrow_mut();
         let state=slot.as_mut().unwrap();
@@ -784,5 +806,90 @@ fn native_file_edit_does_not_accept_a_stale_parent_completion()->Result<()>{
         ensure!(runner.slot.borrow().as_ref().unwrap().session.tabs.len()==old+1,"new tab lost");
         Ok(serde_json::json!({"stale_parent_ignored":true,"explicit_navigation":true,"new_tab":true,
           "back_ms_including_pump":back_ms,"enter_ms_including_pump":enter_ms}))
+    })
+}
+
+#[test]
+#[ignore="Read-only Quick access hit testing on an unswitched private desktop. No pin changes."]
+fn native_quick_access_targets_and_pin_provider()->Result<()>{
+    isolated_navigation("quick-access",|root|{
+        use windows::Win32::UI::Controls::{TVM_GETNEXTITEM,TVM_GETITEMRECT,TVGN_ROOT,TVGN_CHILD,TVGN_NEXT};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        unsafe{OleInitialize(None)?;}let _apt=Apartment;
+        use crate::context_menu_process::{self as worker,isolation_tests::Environment};
+        let _desktop=Environment::set("ZSDESK_MENU_TEST_DESKTOP",format!("ZSDesk.IntegrationNavigation.{}",std::process::id()));
+        let _workspace=Environment::set("ZSDESK_MENU_ROOT",root.join("workers"));
+        let _probe=Environment::set("ZSDESK_MENU_TEST_PROBE","menu-dismiss");
+        let runner=create(root)?;
+        {let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+            state.session.ui.context_menu.mode=zsdesk_core::model::explorer::ContextMenuMode::Windows11;
+            state.session.ui.context_menu.quick_first=false;
+            crate::context_preferences::publish(&state.config_path,&state.session.ui.context_menu);
+        }
+        let before=path(&runner);
+        let (hwnd,tree)=runner.slot.borrow().as_ref().unwrap().tree.as_ref().context("missing navigation tree")?.menu_control().context("tree view")?;
+        let next=|how:u32,id:isize|unsafe{SendMessageW(hwnd,TVM_GETNEXTITEM,Some(WPARAM(how as usize)),Some(LPARAM(id)))}.0;
+        let end=Instant::now()+Duration::from_secs(5);
+        while next(TVGN_CHILD,next(TVGN_ROOT,0))==0&&Instant::now()<end{pump(runner.hwnd,50);}
+        let mut node=next(TVGN_CHILD,next(TVGN_ROOT,0));
+        let mut client=RECT::default();unsafe{GetClientRect(hwnd,&mut client)?;}
+        let mut count=0;let mut resolved=0;let mut fullrow=0;let mut shell=0;let mut direct=0;
+        let mut targets=std::collections::HashSet::new();
+        let mut clicked=None;
+        while node!=0&&count<24{
+            let mut r=RECT::default();unsafe{std::ptr::write_unaligned((&mut r as *mut RECT).cast::<isize>(),node);}
+            let ok=unsafe{SendMessageW(hwnd,TVM_GETITEMRECT,Some(WPARAM(1)),Some(LPARAM((&mut r as *mut RECT)as isize)))}.0;
+            if ok==0||r.bottom>client.bottom{break;}
+            if r.top>=0{
+                count+=1;
+                let mut label=POINT{x:r.left+2,y:(r.top+r.bottom)/2};
+                unsafe{ClientToScreen(hwnd,&mut label)}.ok()?;
+                let mut edge=POINT{x:client.right-12,y:(r.top+r.bottom)/2};unsafe{ClientToScreen(hwnd,&mut edge)}.ok()?;
+                if let Some(id)=navigation_menu::probe_item(hwnd,&tree,label){
+                    resolved+=1;
+                    if navigation_menu::probe_item(hwnd,&tree,edge).as_ref()==Some(&id){fullrow+=1;}
+                    if let Ok(item)=zsdesk_windows::shell::pidl::item_from_pidl(&id){
+                        if unsafe{item.BindToHandler::<_,windows::Win32::UI::Shell::IContextMenu>(None,&windows::Win32::UI::Shell::BHID_SFUIObject)}.is_ok(){direct+=1;}
+                    }
+                    if zsdesk_windows::shell::menu::ShellMenu::for_items(runner.hwnd,std::slice::from_ref(&id)).is_ok(){shell+=1;}
+                    if count>=5 || clicked.is_none(){clicked=Some((r.left+2,(r.top+r.bottom)/2,id.clone()));}
+                    targets.insert(id);
+                }
+            }
+            node=next(TVGN_NEXT,node);
+        }
+        println!("Quick access: rows={count}, label={resolved}, row={fullrow}, unique={}, parent_bind={shell}, item_bind={direct}",targets.len());
+        ensure!(resolved==count && fullrow==count && targets.len()==count,"unresolved or ambiguous Quick access target");
+        if let Some((x,y,id))=clicked {
+            let lp=LPARAM(((x as u16 as u32)|((y as u16 as u32)<<16))as isize);
+            unsafe{SendMessageW(hwnd,WM_RBUTTONDOWN,Some(WPARAM(2)),Some(lp));SendMessageW(hwnd,WM_RBUTTONUP,Some(WPARAM(0)),Some(lp));}
+            ensure!(navigation_menu::test_active(runner.hwnd),"no tree menu created for actual click");
+            let until=Instant::now()+Duration::from_secs(12);
+            while navigation_menu::test_active(runner.hwnd){pump(runner.hwnd,12);ensure!(Instant::now()<until,"tree menu timeout");}
+            let diag=worker::read_recent_diagnostics()["current"].clone();
+            println!("Provider result: error={} observed={} phase={}",diag["error"],diag["timing"]["menu_open_observation"],diag["phase"]);
+            worker::shutdown_idle_worker();
+            let menu=zsdesk_windows::shell::menu::ShellMenu::for_items(runner.hwnd,&[id])?;
+            menu.populate(false,false)?;
+            let verbs=(0..unsafe{GetMenuItemCount(Some(menu.hmenu()))}).filter_map(|i|menu.verb(unsafe{GetMenuItemID(menu.hmenu(),i)})).filter(|v|v.contains("home")||v.contains("frequent")).collect::<Vec<_>>();
+            println!("Tree collection verbs: {verbs:?}");
+            ensure!(diag["error"].is_null()&&diag["timing"]["menu_open_observation"].is_string(),"no tree menu presented");
+        }
+        // Ignore bursts caused by icons or duplicate provider updates. Keeping
+        // the native node stable also preserves hover and expansion state.
+        for i in 0..4{
+            for _ in 0..16{post(runner.hwnd,zsdesk_windows::shell::WM_QUICK_ACCESS_CHANGED,0,0);}
+            let until=Instant::now()+Duration::from_secs(5);
+            loop{
+                pump(runner.hwnd,80);
+                if runner.slot.borrow().as_ref().unwrap().quick_refresh.completed()>i{break;}
+                ensure!(Instant::now()<until,"Quick access refresh worker did not complete");
+            }
+        }
+        let rebuilds=runner.slot.borrow().as_ref().unwrap().quick_refresh.rebuilds;
+        ensure!(rebuilds<=1,"unchanged Quick access rebuilt {rebuilds} times");
+        println!("64 repeated notifications: {rebuilds} Quick access rebuilds");
+        ensure!(before==path(&runner),"right-click probe navigated");
+        Ok(serde_json::json!({"rows":count,"full_row":fullrow,"no_navigation":true,"pins_modified":false}))
     })
 }

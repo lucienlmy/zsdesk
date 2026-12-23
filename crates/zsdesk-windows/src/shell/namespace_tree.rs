@@ -249,7 +249,7 @@ impl NamespaceTreeHost {
         let advise_cookie = unsafe { tree.TreeAdvise(&events)? };
         PENDING_SYNCS.with(|pending|{pending.borrow_mut().insert(hwnd.0 as isize,Rc::downgrade(&pending_sync));});
         let changes = quick_access.as_ref().and_then(super::pidl::item_pidl).and_then(|pidl|
-            super::notify::ChangeNotify::register(parent, super::WM_QUICK_ACCESS_CHANGED, &[pidl], false));
+            super::notify::ChangeNotify::quick_access(parent, super::WM_QUICK_ACCESS_CHANGED, pidl));
         let host = Self { tree, events, _filter: filter, quick_access, _quick_access_changes: changes, advise_cookie, hwnd, last_location,
             last_auto_expand: Cell::new(false), syncing,pending_sync,bounds:Cell::new(bounds),libraries_visible,spacing:options.spacing,style:options.style };
         if let Some(view) = host.tree_view() {
@@ -361,7 +361,10 @@ impl NamespaceTreeHost {
     }
 
     pub fn set_visible(&self, visible: bool) {
-        if !self.hwnd.0.is_null() { let _ = unsafe { ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE }) }; }
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW,GWL_STYLE,WS_VISIBLE};
+        if !self.hwnd.0.is_null() && (unsafe{GetWindowLongW(self.hwnd,GWL_STYLE)} as u32 & WS_VISIBLE.0!=0)!=visible{
+            let _=unsafe{ShowWindow(self.hwnd,if visible{SW_SHOW}else{SW_HIDE})};
+        }
     }
 
     /// Synchronizes a visible item without opening collapsed branches.
@@ -438,6 +441,17 @@ impl NamespaceTreeHost {
         let expanded = unsafe { self.tree.GetItemState(item, NSTCIS_EXPANDED.0 as u32) }
             .map_or(true, |flags| flags & NSTCIS_EXPANDED.0 as u32 != 0);
         let style = NSTCRS_VISIBLE.0 | if expanded { NSTCRS_EXPANDED.0 } else { 0 };
+        // Don't expose the intermediate tree with its entire first root absent.
+        use windows::Win32::UI::WindowsAndMessaging::WM_SETREDRAW;
+        struct Thaw(HWND);
+        impl Drop for Thaw {fn drop(&mut self){unsafe{
+            SendMessageW(self.0,WM_SETREDRAW,Some(WPARAM(1)),None);
+            let _=windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.0),None,false);
+        }}}
+        let _thaw=self.tree_view().filter(|view|unsafe{IsWindowVisible(*view)}.as_bool()).map(|view|{
+            unsafe{SendMessageW(view,WM_SETREDRAW,Some(WPARAM(0)),None);}
+            Thaw(view)
+        });
         unsafe {
             self.tree.RemoveRoot(item)?;
             self.tree.InsertRoot(0, item, navigation_enum_flags(), style as u32, &self._filter)?;

@@ -1057,6 +1057,10 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
                     return Ok(MenuOutcome::ShellInvoked);
                 }
                 Some("properties")=>properties=true,
+                Some(verb @ ("pintohome"|"unpinfromhome"))=>{
+                    state.allow(true)?;
+                    return crate::quick_access::execute(&request.pidls,verb=="pintohome");
+                }
                 Some(id)=>{
                     if let Some(action)=common::outcome(id){
                         state.allow(true)?;
@@ -1152,7 +1156,10 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         }
         menu.populate(request.rename,request.extended)?;
         let (folder,exe)=common::selected_kind(&request);
-        if folder||exe{menu.file_manager_commands(folder,exe,&effective_options)?;}
+        if folder||exe{
+            let pinned=if folder{crate::quick_access::target(&request.pidls).and_then(|p|crate::quick_access::pinned(&p).ok())}else{None};
+            menu.file_manager_commands_with_pin(folder,exe,&effective_options,pinned)?;
+        }
         let reveal = common::result_location(&request);
         if reveal { menu.insert_result_location()?; }
         if request.mode==Mode::Background && request.folder.is_some(){menu.expose_new_folder();}
@@ -1220,6 +1227,10 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             else if let Some(host)=&background_view{menu.track_selected_in_view_before(window,point,&request.pidls,&host.browser,
                 MenuInterceptions{rename:request.rename,open:request.open,file_actions},&mut||state.allow(true))?}
             else{menu.track_selected_before(window,point,&request.pidls,usize::from(reveal),MenuInterceptions{rename:request.rename,open:request.open,file_actions},&mut||state.allow(true))?};
+        if matches!(outcome,MenuOutcome::PinQuickAccess|MenuOutcome::UnpinQuickAccess){
+            state.allow(true)?;
+            return crate::quick_access::execute(&request.pidls,outcome==MenuOutcome::PinQuickAccess);
+        }
         if matches!(outcome,MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer){state.allow(true)?;return Ok(outcome);}
         if reveal && outcome == MenuOutcome::Application(zsdesk_windows::shell::menu::APP_FIRST) {
             state.allow(true)?;

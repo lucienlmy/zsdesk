@@ -38,6 +38,7 @@ mod integrated_search;
 pub(crate) mod startup_settings;
 mod context_menu;
 mod navigation_menu;
+mod name_width;
 mod context_manager;
 #[cfg(test)]mod context_menu_regression;
 #[cfg(test)]mod session_regression;
@@ -64,6 +65,7 @@ mod organizer;
 mod media_sort;
 const ACTION_PICKER_TREE:usize=0x7039;
 const TIMER_QUICK_ACCESS: usize = 0x5a7a;
+const TIMER_QUICK_RESULT:usize=0x5a7b;
 const ACTION_FOLDER_FILTER:usize=0x7038;
 const ACTION_PICKER_JUMP:usize=0x7037;
 pub(crate) mod diagnostics;
@@ -349,6 +351,9 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
         if msg.message==WM_KEYDOWN && slot.try_borrow().ok().is_some_and(|s|s.as_ref().is_some_and(|w|w.columns.owns(msg.hwnd)))
             && (matches!(msg.wParam.0 as u16,0x2e|0x71) || (unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0 && matches!(msg.wParam.0 as u16,0x41|0x43|0x56|0x58))) {continue;}
         dual_pane::activate_for_message(&slot,&msg);
+        if matches!(msg.message,WM_LBUTTONDOWN|WM_LBUTTONDBLCLK){
+            if let Ok(mut guard)=slot.try_borrow_mut(){if let Some(state)=guard.as_mut(){state.name_column_press(&msg);}}
+        }
         if pane_input::blank_double_click(&slot,&msg,&mut blank_clicks){continue;}
         let native_row = row_click.observe(hwnd, &msg, &slot);
         if !native_row && gestures.process(hwnd,&msg,&slot) { hover_preview.dismiss(&mut quick_preview);continue; }
@@ -474,6 +479,9 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
             }
         }
         unsafe { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); }
+        if msg.message==WM_LBUTTONUP{
+            if let Ok(mut guard)=slot.try_borrow_mut(){if let Some(state)=guard.as_mut(){state.finish_name_width();}}
+        }
         if rename_pause.is_none() && ([WM_ACTION,WM_LAYOUT,WM_SIZE,WM_SHELL_SELECTION_CHANGED,WM_SHELL_NAVIGATED].contains(&msg.message)
             || (msg.message==WM_MOUSEMOVE && slot.try_borrow().ok().is_some_and(|s|s.as_ref().is_some_and(|w|w.preview_resize.is_some())))){
             preview_process::sync_pane(hwnd,&slot,&mut pane_preview);
@@ -570,6 +578,8 @@ struct WindowState {
     routing_pane_message: bool,
     pane_splitter_drag: Option<(i32,u16)>,
     tree: Option<NamespaceTreeHost>,
+    name_drag:Option<name_width::Drag>,
+    quick_refresh:crate::quick_access::Refresh,
     address_edit: HWND,
     search_edit: HWND,
     rename_hwnd: HWND,
@@ -662,7 +672,7 @@ impl WindowState {
         Self {
             picker:None,
             search_panel:search_panel::SearchPanel::default(),
-            hwnd: HWND::default(), dpi: 96, search_saved_preferences:session.ui.search_preferences(),bookmarks_saved:session.bookmarks.clone(),session_ending:false,session, config_path, modern, browser: None, tree: None,
+            hwnd: HWND::default(), dpi: 96, search_saved_preferences:session.ui.search_preferences(),bookmarks_saved:session.bookmarks.clone(),session_ending:false,session, config_path, modern, browser: None, tree: None,name_drag:None,quick_refresh:Default::default(),
             browser_source:0,destroyed:false,folder_sizes:Default::default(),view_hwnd:HWND::default(),navigation_epoch:0,
             other_pane:Default::default(),columns:Default::default(),active_pane_right:false,background_pane:false,routing_pane_message:false,pane_splitter_drag:None,
             address_edit: HWND::default(), search_edit: HWND::default(), rename_hwnd: HWND::default(), rename_id: None,
@@ -1015,7 +1025,7 @@ impl WindowState {
     }
 
     fn schedule_name_fit(&self){
-        if self.session.ui.auto_name_width && self.picker.is_none(){
+        if (self.session.ui.auto_name_width||!self.session.ui.manual_name_widths.is_empty()) && self.picker.is_none(){
             unsafe{SetTimer(Some(self.hwnd),TIMER_NAME_FIT,260,None);}
         }
     }
@@ -1334,7 +1344,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
     if msg == zsdesk_windows::shell::WM_QUICK_ACCESS_CHANGED {
         // Consume the Shell lock immediately, even inside a re-entrant menu.
-        if wp.0 != 0 { let _ = zsdesk_windows::shell::notify::read_change(wp, lp); }
+        if wp.0 != 0 && zsdesk_windows::shell::notify::take_event(wp,lp)==0 {return LRESULT(0);}
         unsafe { SetTimer(Some(hwnd), TIMER_QUICK_ACCESS, 160, None); }
         return LRESULT(0);
     }
@@ -1765,7 +1775,16 @@ impl WindowState {
                 if wp.0==deferred_selection::TIMER{self.poll_pane_selections();}
                 if wp.0 == TIMER_QUICK_ACCESS {
                     let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_QUICK_ACCESS) };
-                    if self.tree.as_ref().is_some_and(|tree| tree.refresh_quick_access().is_err()) {
+                    if self.tree.is_some() && self.session.ui.show_tree {
+                        self.quick_refresh.request();
+                        unsafe{SetTimer(Some(self.hwnd),TIMER_QUICK_RESULT,100,None);}
+                    }
+                }
+                if wp.0==TIMER_QUICK_RESULT{
+                    let (changed,waiting)=self.quick_refresh.poll();
+                    if !waiting {let _=unsafe{KillTimer(Some(self.hwnd),TIMER_QUICK_RESULT)};}
+                    if changed && self.session.ui.show_tree &&
+                       self.tree.as_ref().is_some_and(|tree|tree.refresh_quick_access().is_err()){
                         self.rebuild_navigation_tree();
                     }
                 }
@@ -1784,16 +1803,12 @@ impl WindowState {
                         if let Some(browser)=&self.other_pane.browser{let _=browser.settle_column_header();}
                     }
                 }
+                if wp.0==name_width::WATCH && unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)}>=0{
+                    self.finish_name_width();
+                }
                 if wp.0==TIMER_NAME_FIT {
                     let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAME_FIT)};
-                    if self.session.ui.auto_name_width && self.picker.is_none(){
-                        if self.pending.is_none() && self.queued.is_none(){
-                            if let Some(b)=&self.browser{b.fit_name_column(self.font);}
-                        }
-                        if self.session.ui.dual_pane && self.other_pane.ready_for_columns(){
-                            if let Some(b)=&self.other_pane.browser{b.fit_name_column(self.font);}
-                        }
-                    }
+                    self.fit_name_widths();
                 }
                 if wp.0==TIMER_NAV_TREE {
                     let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAV_TREE)};

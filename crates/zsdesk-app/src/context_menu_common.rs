@@ -39,6 +39,14 @@ pub(super) fn specification(request: &Request) -> MenuSpec {
             spec.items.insert(at,menus::item(zsdesk_core::i18n::text(label),verb));at+=1;
         }
     }
+    if folder {
+        if let Some(pin)=crate::quick_access::target(&request.pidls).and_then(|p|crate::quick_access::pinned(&p).ok()){
+            let (verb,label)=if pin{("unpinfromhome","从快速访问取消固定")}else{("pintohome","固定到快速访问")};
+            if zsdesk_windows::shell::menu::common_command_visible(&request.options,verb,label){
+                spec.items.insert(at,menus::item(zsdesk_core::i18n::text(label),verb));at+=1;
+            }
+        }
+    }
     if folder && request.options.pin_folder.is_some() {
         let label=if request.options.pin_folder==Some(true){"取消置顶文件夹"}else{"置顶文件夹"};
         spec.items.insert(at,menus::item(zsdesk_core::i18n::text(label),"zsdesk-folder-pin"));at+=1;

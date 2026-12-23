@@ -522,6 +522,9 @@ pub struct ExplorerUi {
     pub reuse_folder_tabs: bool,
     pub limit_folder_tabs: bool,
     pub auto_name_width: bool,
+    /// Width in physical pixels and the DPI at the time of a manual header drag.
+    #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]
+    pub manual_name_widths: std::collections::BTreeMap<PathBuf,(u32,u32)>,
     pub quick_sort_bar: bool,
     pub media_resolution: bool,
     pub folder_pin_bar: bool,
@@ -653,7 +656,7 @@ fn new_tab_defaults_migrate_from_one_flag_and_round_trip_mixed_sources() {
 
 impl Default for ExplorerUi {
     fn default() -> Self {
-        Self { language:crate::i18n::LanguagePreference::System,startup_location:StartupLocation::default(),new_tab_location:NewTabLocation::default(), tab_placement:TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dense_side_tabs:false,reuse_folder_tabs:true,limit_folder_tabs:false,auto_name_width:true,quick_sort_bar:false,media_resolution:false,folder_pin_bar:false,folder_color_marks:false,thumbnail_folder_sizes:false,ctrl_click_folder_tab:false,pinned_folders:Vec::new(),fast_move:false,fast_delete:false,dual_pane:false, folder_layouts:Default::default(), saved_view_preset: None, pane_ratio:500,
+        Self { language:crate::i18n::LanguagePreference::System,startup_location:StartupLocation::default(),new_tab_location:NewTabLocation::default(), tab_placement:TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dense_side_tabs:false,reuse_folder_tabs:true,limit_folder_tabs:false,auto_name_width:true,manual_name_widths:Default::default(),quick_sort_bar:false,media_resolution:false,folder_pin_bar:false,folder_color_marks:false,thumbnail_folder_sizes:false,ctrl_click_folder_tab:false,pinned_folders:Vec::new(),fast_move:false,fast_delete:false,dual_pane:false, folder_layouts:Default::default(), saved_view_preset: None, pane_ratio:500,
             double_click_close_tab:true, right_click_close_tab:false, open_folders_in_new_tab:false, new_tab_sources:None,
             navigation_spacing:NavigationSpacing::System, navigation_style:NavigationStyle::System, file_size_unit:FileSizeUnit::System, mouse_gestures:true, everything_folder_sizes:false,
             confirm_close_tab:false, confirm_close_window:false,

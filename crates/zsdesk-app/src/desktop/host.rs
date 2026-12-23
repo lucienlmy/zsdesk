@@ -159,6 +159,7 @@ pub enum After {
     Rename { fence: u64, key: String, name: String },
     PickFolder { replace: Option<u64> },
     ProfileDirectory { reset:bool },
+    WebDav,
     /// Adds a folder-mapped tab to this fence's group.
     PickFolderTab { to: u64 },
     /// "+" in the title bar: choose the kind of new tab.
@@ -2219,7 +2220,7 @@ impl DesktopHost {
             win.scroll=win.scroll.clamp(0,g.max_scroll);
             g=win.geometry(&fence);
         }
-        let (rect, text, multiline) = match &target {
+        let (rect, text, center) = match &target {
             RenameTarget::Title if win.tabbed() => {
                 let active = win.active_index();
                 let chip = g.tabs.iter().find(|(i, _)| *i == active).map_or(g.title, |(_, r)| *r);
@@ -2243,7 +2244,7 @@ impl DesktopHost {
         // Fence pixels come from UpdateLayeredWindow. Ordinary child EDITs
         // are not part of that bitmap. Use an opaque popup owned by our
         // hidden host, independent of Explorer's desktop child hierarchy.
-        let Some(edit)=super::create_rename_edit(self.hwnd,win.hwnd,win.dpi,rect,&text,multiline,end) else{return;};
+        let Some(edit)=super::create_rename_edit(self.hwnd,win.hwnd,win.dpi,rect,&text,center,end) else{return;};
         win.rename=Some((edit,target));
         self.render(id);
     }
@@ -2257,7 +2258,7 @@ impl DesktopHost {
         let focused=unsafe{windows::Win32::UI::Input::KeyboardAndMouse::GetFocus()}==edit;
         let _ = unsafe { DestroyWindow(edit) };
         if focused && !self.shutting_down {super::layer::focus(self.fences[index].hwnd);}
-        let text = text.trim().to_string();
+        let text = text.trim().replace(['\r','\n','\t']," ");
         let mut after = After::Nothing;
         if commit && !text.is_empty() {
             match target {
@@ -2339,6 +2340,11 @@ impl DesktopHost {
             items.push(submenu(zsdesk_core::i18n::text("自动收取"), rules));
         } else {
             items.push(entry(if crate::edition::desktop_only(){zsdesk_core::i18n::text("在系统资源管理器中打开")}else{zsdesk_core::i18n::text("在 ZSDesk 中打开")}, "open-explorer", true, false));
+            items.push(submenu(zsdesk_core::i18n::text("子文件夹打开方式"),vec![
+                entry(zsdesk_core::i18n::text("跟随全局设置"),"fence-open-default",true,fence.browse_inside.is_none()),
+                entry(zsdesk_core::i18n::text("在格子中打开"),"fence-open-inside",true,fence.browse_inside==Some(true)),
+                entry(zsdesk_core::i18n::text("在格子外打开"),"fence-open-outside",true,fence.browse_inside==Some(false)),
+            ]));
             items.push(entry(zsdesk_core::i18n::text("返回上一级"), "browse-up", fence.browse.is_some(), false));
             items.push(entry(zsdesk_core::i18n::text("更改映射的文件夹…"), "change-folder", true, false));
             items.push(entry(zsdesk_core::i18n::text("刷新"), "refresh", true, false));
@@ -2363,6 +2369,7 @@ impl DesktopHost {
             submenu(zsdesk_core::i18n::text("配置目录"),vec![
                 entry(zsdesk_core::i18n::text("选择默认配置目录…"),"profile-folder",true,false),
                 entry(zsdesk_core::i18n::text("恢复默认配置目录"),"profile-default",true,false),
+                entry(zsdesk_core::i18n::text("WebDAV 同步…"),"webdav-sync",true,false),
             ]),
             entry(if s.organize { zsdesk_core::i18n::text("重新整理桌面") } else { zsdesk_core::i18n::text("一键整理桌面") }, "organize", true, false),
             entry(zsdesk_core::i18n::text("还原系统桌面图标"), "restore", s.organize, false),
@@ -2416,6 +2423,7 @@ impl DesktopHost {
             "folder-system-menu" if self.target_folder(fid).is_some()=>return After::FolderSystemMenu{fence:fid,point},
             "paste" if self.target_folder(fid).is_some()=>return After::Verb{fence:fid,verb:"paste",background:true},
             "profile-folder"|"profile-default"=>return After::ProfileDirectory{reset:id=="profile-default"},
+            "webdav-sync"=>return After::WebDav,
             "new-fence" => self.new_desktop_fence(Some(point)),
             "new-folder-fence" => return After::PickFolder { replace: None },
             "change-folder" => return After::PickFolder { replace: Some(fid) },
@@ -2453,6 +2461,12 @@ impl DesktopHost {
             "toggle-hidden" => self.toggle_hidden(),
             "double-click" => { self.config.settings.double_click_toggle = !self.config.settings.double_click_toggle; self.schedule_save(); super::update_hook(self.config.settings.double_click_toggle,self.config.settings.organize); }
             "browse-inside" => { self.config.settings.browse_inside = !self.config.settings.browse_inside; self.schedule_save(); }
+            "fence-open-default"|"fence-open-inside"|"fence-open-outside"=>{
+                if let Some(fence)=self.config.fence_mut(fid).filter(|f|!f.is_desktop()){
+                    fence.browse_inside=match id{"fence-open-inside"=>Some(true),"fence-open-outside"=>Some(false),_=>None};
+                    self.schedule_save();
+                }
+            }
             "hover-expand" => { self.config.settings.hover_expand = !self.config.settings.hover_expand; self.schedule_save(); }
             "show-counts" => { self.config.settings.show_counts = !self.config.settings.show_counts; self.schedule_save(); self.render_all(); }
             "blur" => {
@@ -2989,7 +3003,7 @@ fn primary_monitor() -> Monitor {
         .unwrap_or(Monitor { name: String::new(), work: RECT { left: 0, top: 0, right: 1920, bottom: 1040 }, dpi: 96, primary: true })
 }
 
-fn monitor_from_point(point: POINT) -> Monitor {
+pub(super) fn monitor_from_point(point: POINT) -> Monitor {
     let monitor = unsafe { windows::Win32::Graphics::Gdi::MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
     monitor_info(monitor).unwrap_or_else(primary_monitor)
 }

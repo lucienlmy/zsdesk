@@ -85,6 +85,35 @@ function Assert-ChildPath([string]$Path,[string]$Parent) {
     }
 }
 
+function Write-PackageLicenses([string]$Source,[string]$Destination) {
+    # Retain named project notices and include the complete, byte-identical
+    # license text once for each group of dependencies that share it.
+    [void][IO.Directory]::CreateDirectory($Destination)
+    $groups=[ordered]@{}
+    foreach($file in (Get-ChildItem -LiteralPath $Source -File -Recurse | Sort-Object FullName)){
+        $name=$file.FullName.Substring($Source.Length+1).Replace('\','/')
+        if($name -in @('NOTICE.txt','Native-menu-MIT.txt','MinHook-BSD.txt','ZSUI-MPL-2.0.txt','Archive-components.txt','SQLite-PublicDomain.txt')){
+            Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $Destination $name)
+            continue
+        }
+        $hash=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+        if(!$groups.Contains($hash)){$groups[$hash]=[Collections.Generic.List[string]]::new()}
+        $groups[$hash].Add($name)
+    }
+    $path=Join-Path $Destination 'Dependency-licenses.txt'
+    $out=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try{
+        foreach($key in $groups.Keys){
+            $names=$groups[$key]
+            $data=[IO.File]::ReadAllBytes((Join-Path $Source $names[0]))
+            $heading=[Text.Encoding]::UTF8.GetBytes(("`r`n"+('='*66)+"`r`n"+($names -join "`r`n")+"`r`n"+('-'*66)+"`r`n"))
+            $out.Write($heading,0,$heading.Length)
+            $out.Write($data,0,$data.Length)
+            $out.WriteByte(10)
+        }
+    }finally{$out.Dispose()}
+}
+
 function Assert-Payload([string]$Directory,$Manifest) {
     $actual = @(Get-ChildItem -LiteralPath $Directory -Recurse -File)
     if ($actual.Count -ne $Manifest.files.Count+1) { throw 'Unexpected files in package payload' }
@@ -130,9 +159,16 @@ try {
         $windowHook=(Get-Content -LiteralPath (Join-Path $TargetDir 'release\ZSDeskWindowHook.name') -Raw).Trim()
         if($windowHook -notmatch '^ZSDeskWindowHook-[0-9a-f]{16}\.dll$'){throw 'Invalid window hook identity'}
         Copy-Item -LiteralPath (Join-Path $TargetDir "release\$windowHook") -Destination (Join-Path $stage $windowHook)
-        Copy-Item -LiteralPath (Join-Path $root 'packaging\licenses') -Destination (Join-Path $stage 'licenses') -Recurse
+        Write-PackageLicenses (Join-Path $root 'packaging\licenses') (Join-Path $stage 'licenses')
         Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $stage 'LICENSE.txt')
-        Copy-Item -LiteralPath (Join-Path $root 'CHANGELOG.md') -Destination (Join-Path $stage 'CHANGELOG.md')
+        # Keep the three most recent releases available offline. The complete
+        # history remains in the repository and is linked from the package.
+        $history=[IO.File]::ReadAllText((Join-Path $root 'CHANGELOG.md'))
+        $sections=[regex]::Matches($history,'(?m)^## [0-9]+\.[0-9]+\.[0-9]+\b')
+        if($sections.Count -gt 3) {
+            $history=$history.Substring(0,$sections[3].Index).TrimEnd()+"`r`n`r`n[完整更新日志 / Full changelog](https://github.com/qiu7824/zsdesk/blob/main/CHANGELOG.md)`r`n"
+        }
+        [IO.File]::WriteAllText((Join-Path $stage 'CHANGELOG.md'),$history,[Text.UTF8Encoding]::new($false))
         Copy-Item -LiteralPath (Join-Path $root 'THIRD-PARTY-NOTICES.txt') -Destination (Join-Path $stage 'THIRD-PARTY-NOTICES.txt')
         if (-not $definition.DesktopOnly) {
             $launcher=Join-Path (Split-Path -Parent $exe) 'space_cleanup.exe'
@@ -169,12 +205,12 @@ try {
             '≡ → 布局、标签页、预览与操作、搜索：界面与搜索选项。',
             '≡ → 右键菜单：选择菜单样式和显示的命令。',
             '≡ → 系统集成：文件夹默认打开方式。')
-        if ($definition.DesktopOnly) {$readme=@("ZSDesk $version 桌面盒子独立版 — Windows x64",'','运行 ZSDesk.exe 启动桌面格子。','支持文件夹映射、格子标签页、拖放整理、预览、主题与独立登录启动。','配置目录：%APPDATA%\ZSDesk-DesktopBox；与文件管理版和主题版分别保存。','外部文件夹使用系统资源管理器打开。','此版本不包含文件管理主窗口、全盘搜索和文件夹接管。')}
+        if ($definition.DesktopOnly) {$readme=@("ZSDesk $version 桌面盒子独立版 — Windows x64",'','运行 ZSDesk.exe 启动桌面格子。','支持文件夹映射、格子标签页、拖放整理、预览、主题与独立登录启动。','安装版配置目录：%APPDATA%\ZSDesk-DesktopBox；与文件管理版和主题版分别保存。','外部文件夹使用系统资源管理器打开。','此版本不包含文件管理主窗口、全盘搜索和文件夹接管。')}
         if ($RoutingDir -and -not $definition.DesktopOnly) { $readme += '≡ → 系统集成 → 文件位置转发：选择应用并接入文件定位。' }
         if ($definition.Desktop -and -not $definition.DesktopOnly) { $readme += @('','桌面格子：ZSDesk.exe --desktop，或从主菜单启动。','支持文件夹映射、腾讯布局导入、悬停展开、分组和屏幕布局。') }
         if ($definition.Network) { $readme += @('','支持 SMB/UNC、系统 FTP；SFTP/SSH 地址需要 SSHFS-Win/WinFsp。') }
-        if($definition.Themed){$readme+=@('','主题版支持亚克力、Mica 和纯色深浅主题；配置独立存放在 AppData\Roaming\ZSDesk-Theme。')}
-        elseif(-not $definition.DesktopOnly){$readme+=@('','配置默认保存在用户 AppData\Roaming\ZSDesk。')}
+        if($definition.Themed){$readme+=@('','主题版支持亚克力、Mica 和纯色深浅主题；安装版配置独立存放在 AppData\Roaming\ZSDesk-Theme。')}
+        elseif(-not $definition.DesktopOnly){$readme+=@('','安装版配置默认保存在用户 AppData\Roaming\ZSDesk。')}
         if(-not $definition.DesktopOnly){
         $readme += @('','≡ → 搜索：选择自带搜索或 Everything 搜索；新配置默认使用自带搜索，已有配置保留原来的选择。',
             '自带搜索使用共享的内存索引和本地快照；普通权限下遍历目录，管理员权限下使用只读 MFT 枚举。',
@@ -182,7 +218,7 @@ try {
             '开发和缓存目录内容默认不收录，可在搜索设置中开启；文件大小、修改时间索引和拼音首字母匹配默认关闭。',
             '使用外部 Everything：在搜索设置中选择自己安装的 Everything.exe 后执行搜索。')
         }
-        $readme+=@('配置目录菜单可为下次普通启动指定位置，空目录从初始设置开始。','portable.flag 使用程序旁 data 目录；--profile-dir 指定独立配置。','安装包与便携包不包含用户路径、桌面布局、搜索索引或系统接管记录。','源码与许可证：https://github.com/qiu7824/zsdesk')
+        $readme+=@('便携 ZIP 自带 portable.flag，配置自动保存到程序旁的 data 文件夹。移动时请复制整个目录；--profile-dir 可指定独立配置。','配置目录 → WebDAV 同步可手动上传或恢复收藏、界面设置和格子布局，默认关闭。','安装包与便携包不包含用户路径、桌面布局、搜索索引或系统接管记录。','源码与许可证：https://github.com/qiu7824/zsdesk')
         $readme -join "`r`n" | Set-Content -LiteralPath (Join-Path $stage '说明.txt') -Encoding utf8BOM
         $english=@("ZSDesk $version ($edition) — Windows x64",'',
             'Language: non-Chinese Windows systems use English by default.',
@@ -195,12 +231,13 @@ try {
             'Click a category or a bookmarked folder icon, then hover to switch. Click a folder name to open it directly. Backspace returns to the previous level.',
             'Network share searches stay within the selected UNC folder or existing mapped network folder.',
             'Settings are preserved during updates. Exit ZSDesk before replacing portable files.',
-            'Use portable.flag for a data folder beside the program, or --profile-dir for a separate configuration.',
+            'Portable ZIPs include portable.flag and store settings in the adjacent data folder. Move the whole directory, or use --profile-dir for a separate profile.',
             'Source and licenses: https://github.com/qiu7824/zsdesk')
         if($definition.DesktopOnly){$english=@("ZSDesk $version Desktop Box — Windows x64",'',
             'Run ZSDesk.exe to start desktop fences. This edition does not include the file manager or search.',
             'The interface follows the Windows display language, using English on non-Chinese systems.',
-            'Settings: %APPDATA%\ZSDesk-DesktopBox. Files and folders remain in their original locations.',
+            'Installed settings: %APPDATA%\ZSDesk-DesktopBox. Files and folders remain in their original locations.',
+            'The portable ZIP stores its settings in the data folder beside ZSDesk.exe.',
             'Source and licenses: https://github.com/qiu7824/zsdesk')}
         $english -join "`r`n" | Set-Content -LiteralPath (Join-Path $stage 'README.en.txt') -Encoding utf8BOM
         if (-not $definition.DesktopOnly) {
@@ -227,8 +264,18 @@ try {
             [IO.Compression.CompressionLevel]::SmallestSize
         }else{[IO.Compression.CompressionLevel]::Optimal}
         [IO.Compression.ZipFile]::CreateFromDirectory($stage,$zip,$compression,$false)
+        # Only a ZIP is portable. The installer and offline MSI consume the
+        # unmodified staging tree and continue to use the installed profile.
+        $archive=[IO.Compression.ZipFile]::Open($zip,[IO.Compression.ZipArchiveMode]::Update)
+        try {
+            if ($archive.GetEntry('portable.flag') -or (Test-Path -LiteralPath (Join-Path $stage 'portable.flag'))) { throw 'Unexpected portable marker in the installer payload' }
+            [void]$archive.CreateEntry('portable.flag',[IO.Compression.CompressionLevel]::NoCompression)
+        } finally { $archive.Dispose() }
         $archive=[IO.Compression.ZipFile]::OpenRead($zip)
-        try { if ($archive.Entries.Count -ne $files.Count+1) { throw 'ZIP file count mismatch' } } finally { $archive.Dispose() }
+        try {
+            $marker=$archive.GetEntry('portable.flag')
+            if (!$marker -or $marker.Length -ne 0 -or $archive.Entries.Count -ne $files.Count+2) { throw 'Invalid portable ZIP payload' }
+        } finally { $archive.Dispose() }
         if ($InnoCompiler) {
             $arguments=@('/Qp',"/DSourceDir=$stage","/DOutputDir=$WorkDir","/DMyAppVersion=$version","/DEdition=$edition","/DEditionName=$($definition.Name)","/DHasDesktop=$([int]$definition.Desktop)",(Join-Path $root 'packaging\windows\zsdesk.iss'))
             & $InnoCompiler @arguments 1>(Join-Path $WorkDir "installer.$edition.current.log")

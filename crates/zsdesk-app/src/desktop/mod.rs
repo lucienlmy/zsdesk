@@ -784,6 +784,14 @@ fn run_after(after: After) {
             }
             refresh_fence(fence);
         }
+        After::WebDav=>{
+            if let Some((owner,profile))=with_host(|h|{h.save_now();(h.hwnd,h.explorer_config.clone())}){
+                if let Err(e)=crate::profile_sync::show(owner,&profile){
+                    let text=wide(&e.to_string());
+                    unsafe{MessageBoxW(Some(owner),PCWSTR(text.as_ptr()),windows::core::w!("WebDAV"),MB_OK);}
+                }
+            }
+        }
         After::ProfileDirectory{reset}=>{
             let owner=with_host(|h|h.hwnd).unwrap_or_default();
             let dir=if reset{None}else{
@@ -1151,13 +1159,13 @@ fn open(fence: u64, index: usize, explorer: bool) {
 }
 
 fn open_with_verb(fence: u64, index: usize, explorer: bool, verb: Option<&str>) {
-    let Some((hwnd, entry, is_desktop, inside)) = with_host(|h| {
+    let Some((hwnd, entry, inside)) = with_host(|h| {
         let i = h.win_index(fence)?;
         let entry = h.fences[i].entries.get(index)?.clone();
-        Some((h.fences[i].hwnd, entry, h.config.fence(fence)?.is_desktop(), h.config.settings.browse_inside))
+        Some((h.fences[i].hwnd, entry, h.config.fence(fence)?.opens_inside(h.config.settings.browse_inside,explorer)))
     }).flatten() else { return };
     if entry.is_container() && !entry.is_link {
-        if !is_desktop && inside && !explorer {
+        if inside {
             if let Some(path) = entry.path.clone() { with_host(|h| h.browse_into(fence, path)); return; }
         }
         // ZSDesk hosts file-system folders and the main Shell folders itself.
@@ -1437,25 +1445,83 @@ fn rename_selection_end(text:&str,select_stem:bool)->usize{
     part.encode_utf16().count()
 }
 
-fn create_rename_edit(host:HWND,owner:HWND,dpi:u32,rect:zsdesk_ui::chrome::Rect,text:&str,multiline:bool,end:usize)->Option<HWND>{
-    use windows::Win32::{Graphics::Gdi::ClientToScreen,UI::{Controls::EM_SETSEL,Input::KeyboardAndMouse::SetFocus}};
+#[derive(Clone,Copy)]
+struct RenameLayout {
+    anchor:POINT,work:windows::Win32::Foundation::RECT,
+    cell_width:i32,min_height:i32,dpi:u32,center:bool,font:HFONT,
+}
+impl RenameLayout{
+    fn bounds(&self,text_width:i32,line_height:i32,lines:i32)->windows::Win32::Foundation::RECT{
+        let scale=|v|zsdesk_ui::chrome::scale(v,self.dpi);
+        let work=self.work;
+        let max_width=(work.right-work.left).max(1).min(scale(520));
+        let step=scale(24).max(1);
+        let wanted=(text_width.max(0).min(max_width)+scale(24)+step-1)/step*step;
+        let width=self.cell_width.max(scale(152)).max(wanted).min(max_width);
+        let height=(line_height.max(1)*lines.clamp(1,12)+scale(10)).max(self.min_height).min((work.bottom-work.top).max(1));
+        let x=if self.center{self.anchor.x+(self.cell_width-width)/2}else{self.anchor.x};
+        let left=x.clamp(work.left,(work.right-width).max(work.left));
+        let top=self.anchor.y.clamp(work.top,(work.bottom-height).max(work.top));
+        windows::Win32::Foundation::RECT{left,top,right:left+width,bottom:top+height}
+    }
+    fn fit(&self,edit:HWND){
+        use windows::Win32::{Foundation::{SIZE,RECT},Graphics::Gdi::{GetDC,ReleaseDC,SelectObject,GetTextExtentPoint32W,GetTextMetricsW,TEXTMETRICW},UI::Controls::{EM_GETLINECOUNT,EM_SCROLLCARET}};
+        let dc=unsafe{GetDC(Some(edit))};if dc.is_invalid(){return;}
+        let text=window_text(edit).encode_utf16().collect::<Vec<_>>();
+        let mut size=SIZE::default();let mut metrics=TEXTMETRICW::default();
+        unsafe{
+            let old=SelectObject(dc,self.font.into());
+            let _=GetTextMetricsW(dc,&mut metrics);
+            if !text.is_empty(){let _=GetTextExtentPoint32W(dc,&text,&mut size);}
+            if !old.is_invalid(){SelectObject(dc,old);}
+            ReleaseDC(Some(edit),dc);
+        }
+        let line=metrics.tmHeight.max(zsdesk_ui::chrome::scale(14,self.dpi));
+        let mut current=RECT::default();
+        if unsafe{GetWindowRect(edit,&mut current)}.is_err(){return;}
+        let apply=|r:RECT|{let _=unsafe{SetWindowPos(edit,None,r.left,r.top,r.right-r.left,r.bottom-r.top,
+            SWP_NOZORDER|SWP_NOOWNERZORDER|SWP_NOACTIVATE)};};
+        // Measure wrapped lines *after* choosing the width. The native EDIT
+        // accounts for CJK line breaking, fallback glyphs and its own margins.
+        let mut r=self.bounds(size.cx,line,1);
+        if current.right-current.left!=r.right-r.left{
+            r.bottom=r.top+(current.bottom-current.top);
+            apply(r);current=r;
+        }
+        let lines=unsafe{SendMessageW(edit,EM_GETLINECOUNT,None,None)}.0 as i32;
+        let final_rect=self.bounds(size.cx,line,lines);
+        if current!=final_rect{apply(final_rect);}
+        unsafe{SendMessageW(edit,EM_SCROLLCARET,None,None);}
+        let _=unsafe{windows::Win32::Graphics::Gdi::InvalidateRect(Some(edit),None,true)};
+    }
+}
+fn create_rename_edit(host:HWND,owner:HWND,dpi:u32,rect:zsdesk_ui::chrome::Rect,text:&str,center:bool,end:usize)->Option<HWND>{
+    use windows::Win32::{Graphics::Gdi::ClientToScreen,UI::{Controls::{EM_SETSEL,EM_SETMARGINS},Input::KeyboardAndMouse::SetFocus}};
     let mut point=POINT{x:rect.x,y:rect.y};
     if !unsafe{ClientToScreen(owner,&mut point)}.as_bool(){return None;}
-    let mut frame=windows::Win32::Foundation::RECT::default();
-    unsafe{GetWindowRect(owner,&mut frame)}.ok()?;
-    let scale=|v|zsdesk_ui::chrome::scale(v,dpi.max(96));
-    let width=rect.width.max(scale(64)).min((frame.right-frame.left).max(1));
-    let height=rect.height.max(scale(if multiline{44}else{25}));
-    let x=point.x.clamp(frame.left,(frame.right-width).max(frame.left));
-    let y=point.y.clamp(frame.top,(frame.bottom-height).max(frame.top));
-    let style=if multiline{ES_MULTILINE|ES_CENTER|ES_AUTOVSCROLL}else{ES_AUTOHSCROLL};
+    let dpi=dpi.max(96);
+    let mut layout=RenameLayout{anchor:point,work:host::monitor_from_point(point).work,
+        cell_width:rect.width,min_height:rect.height.max(zsdesk_ui::chrome::scale(26,dpi)),dpi,center,font:HFONT::default()};
+    let r=layout.bounds(0,1,1);
+    let style=ES_MULTILINE|ES_AUTOVSCROLL|if center{ES_CENTER}else{ES_LEFT};
     let text=wide(text);
     let edit=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW,w!("EDIT"),PCWSTR(text.as_ptr()),WS_POPUP|WS_BORDER|WINDOW_STYLE(style as u32),
-        x,y,width,height,Some(host),None,None,None)}.ok()?;
-    if !prepare_rename_edit(edit,owner,dpi) || unsafe{SetPropW(owner,RENAME_EDITOR,Some(HANDLE(edit.0)))}.is_err(){
-        let _=unsafe{DestroyWindow(edit)};return None;
-    }
+        r.left,r.top,r.right-r.left,r.bottom-r.top,Some(host),None,None,None)}.ok()?;
+    let mut metrics = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
+    let _=unsafe{SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0,metrics.cbSize,Some((&mut metrics as *mut NONCLIENTMETRICSW).cast()),0,dpi)};
+    layout.font=unsafe{CreateFontIndirectW(&metrics.lfMessageFont)};
     unsafe{
+        SendMessageW(edit,WM_SETFONT,Some(WPARAM(layout.font.0 as usize)),Some(LPARAM(0)));
+        let margin=zsdesk_ui::chrome::scale(4,dpi) as isize;
+        SendMessageW(edit,EM_SETMARGINS,Some(WPARAM(3)),Some(LPARAM(margin|(margin<<16))));
+        let data=Box::into_raw(Box::new(layout));
+        if !SetWindowSubclass(edit,Some(rename_proc),owner.0 as usize,data as usize).as_bool(){
+            drop(Box::from_raw(data));
+            if !layout.font.is_invalid(){let _=DeleteObject(layout.font.into());}
+            let _=DestroyWindow(edit);return None;
+        }
+        if SetPropW(owner,RENAME_EDITOR,Some(HANDLE(edit.0))).is_err(){let _=DestroyWindow(edit);return None;}
+        layout.fit(edit);
         SendMessageW(edit,EM_SETSEL,Some(WPARAM(0)),Some(LPARAM(end as isize)));
         let _=ShowWindow(edit,SW_SHOW);
         let _=SetFocus(Some(edit));
@@ -1466,21 +1532,7 @@ fn create_rename_edit(host:HWND,owner:HWND,dpi:u32,rect:zsdesk_ui::chrome::Rect,
     Some(edit)
 }
 
-fn prepare_rename_edit(edit: HWND, owner: HWND, dpi: u32)->bool {
-    let mut metrics = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
-    let _ = unsafe { SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, metrics.cbSize, Some((&mut metrics as *mut NONCLIENTMETRICSW).cast()), 0, dpi) };
-    let font = unsafe { CreateFontIndirectW(&metrics.lfMessageFont) };
-    unsafe {
-        SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-        if !SetWindowSubclass(edit, Some(rename_proc), owner.0 as usize, font.0 as usize).as_bool(){
-            if !font.is_invalid(){let _=DeleteObject(font.into());}
-            return false;
-        }
-        true
-    }
-}
-
-unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, owner: usize, font: usize) -> LRESULT {
+unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, owner: usize, data: usize) -> LRESULT {
     let owner = HWND(owner as *mut _);
     match msg {
         WM_KEYDOWN if wp.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_A.0 as usize
@@ -1508,11 +1560,22 @@ unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if GetPropW(owner,RENAME_EDITOR).0==hwnd.0 {let _=RemovePropW(owner,RENAME_EDITOR);}
             let _=RemovePropW(hwnd,RENAME_IME);
             let _ = RemoveWindowSubclass(hwnd, Some(rename_proc), owner.0 as usize);
-            if font!=0{let _ = DeleteObject(HFONT(font as *mut _).into());}
+            let layout=Box::from_raw(data as *mut RenameLayout);
+            if !layout.font.is_invalid(){let _=DeleteObject(layout.font.into());}
         },
         _ => {}
     }
-    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+    let update=matches!(msg,WM_CHAR|WM_PASTE|WM_CUT|WM_CLEAR|WM_UNDO|WM_SETTEXT|
+        WM_IME_COMPOSITION|WM_IME_ENDCOMPOSITION|windows::Win32::UI::Controls::EM_REPLACESEL) || (msg==WM_KEYDOWN && wp.0==windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE.0 as usize);
+    // Native editing may dispatch nested messages, including destruction.
+    let layout=update.then(||unsafe{*(data as *const RenameLayout)});
+    let result=unsafe{DefSubclassProc(hwnd,msg,wp,lp)};
+    if let Some(layout)=layout{
+        if unsafe{GetPropW(owner,RENAME_EDITOR)}.0==hwnd.0 && unsafe{GetPropW(hwnd,RENAME_IME)}.is_invalid(){
+            layout.fit(hwnd);
+        }
+    }
+    result
 }
 
 pub(super) fn post_rename(host: HWND, fence: u64, key: String, name: String) {

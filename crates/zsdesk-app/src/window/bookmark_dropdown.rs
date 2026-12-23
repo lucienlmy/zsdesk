@@ -16,10 +16,10 @@ use zsdesk_windows::flyout::{
 #[derive(Default)]
 struct Page {
     source: Option<usize>,
-    children: Vec<usize>,
+    children: Vec<u32>,
     back: Option<usize>,
-    initial: OnceCell<BookmarkPage>,
-    ready: OnceCell<BookmarkPage>,
+    initial: OnceCell<Box<BookmarkPage>>,
+    ready: OnceCell<Box<BookmarkPage>>,
     loading: RefCell<Option<mpsc::Receiver<Vec<PathBuf>>>>,
 }
 struct Pages<'a> {
@@ -157,7 +157,7 @@ impl<'a> Pages<'a> {
                 .parent_id
                 .and_then(|id| indices.get(&id).copied())
                 .unwrap_or(0);
-            rows[parent].children.push(i);
+            rows[parent].children.push(i as u32);
             if let Some(&n) = indices.get(&b.id) {
                 rows[n].back = Some(parent);
             }
@@ -267,7 +267,7 @@ impl<'a> Pages<'a> {
             page.edit.extend([None, None]);
         }
         for &i in &row.children {
-            let b = &self.source[i];
+            let b = &self.source[i as usize];
             let child = if b.is_folder {
                 command(
                     self.indices[&b.id],
@@ -305,12 +305,12 @@ impl<'a> Pages<'a> {
                 ("new-folder", "新建分类目录", "\u{E8F4}"),
                 ("manage", "管理收藏项", "\u{E70F}"),
                 ("save-tabs", "将所有标签页保存为新分类", "\u{E74E}"),
+                ("import-html", "导入收藏…", "\u{E8B5}"),
+                ("export-html", "导出收藏…", "\u{E74E}"),
             ] {
                 page.items
                     .push(command(self.cmd(id.into()), tr(label), icon(glyph)));
             }
-            page.items
-                .push(bookmark_import_row(self.cmd("import-html".into())));
         }
         page
     }
@@ -321,7 +321,7 @@ impl BookmarkPages for Pages<'_> {
         Some(
             page.ready
                 .get()
-                .unwrap_or_else(|| page.initial.get_or_init(|| self.load(page))),
+                .unwrap_or_else(|| page.initial.get_or_init(|| Box::new(self.load(page)))),
         )
     }
     fn poll(&self, index: usize) -> bool {
@@ -342,18 +342,11 @@ impl BookmarkPages for Pages<'_> {
         };
         channel.take();
         page.ready
-            .set(self.directory_page(&self.source[source], Some(children)))
+            .set(Box::new(self.directory_page(&self.source[source], Some(children))))
             .is_ok()
     }
 }
 
-fn bookmark_import_row(id: usize) -> FlyoutItem {
-    let label = match bookmark_import::menu_item() {
-        MenuItemSpec::Command { label, .. } => label,
-        _ => return FlyoutItem::Separator,
-    };
-    command(id, &label, icon("\u{E8B5}"))
-}
 
 impl WindowState {
     fn highlight_bookmark(&mut self, hit: Hit) {

@@ -153,6 +153,12 @@ impl WindowState {
         let Some((item, pidl)) = id.parse::<usize>().ok().and_then(|i| targets.get(i)) else {
             return Ok(());
         };
+        if let Some(path)=crate::quick_access::target(std::slice::from_ref(pidl)) {
+            if crate::quick_access::pinned(&path)?{
+                self.change_quick_pin(path,false);
+                return Ok(());
+            }
+        }
         let menu = unsafe {
             item.BindToHandler::<_, windows::Win32::UI::Shell::IContextMenu>(
                 None,

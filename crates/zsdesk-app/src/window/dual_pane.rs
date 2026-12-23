@@ -488,7 +488,13 @@ impl WindowState {
     }
 
     pub(super) fn poll_folder_sizes(&mut self) {
-        self.rebuild_color_scheme_views();
+        // A delayed palette refresh recreates DefView and re-navigates the
+        // current tab. Never let that timer tear down an editor or header drag.
+        let focus=unsafe{GetFocus()};
+        if !self.address_editing && self.name_drag.is_none() && focus!=self.search_edit &&
+            (focus.is_invalid() || !text_input_window(focus)){
+            self.rebuild_color_scheme_views();
+        }
         self.sync_search_preferences();
         self.poll_folder_sizes_inner();
     }
@@ -759,6 +765,12 @@ pub(super) fn native_exercise(slot:&Slot,output:&std::path::Path,pump:fn(u64))->
         unsafe{state.navigate_to(ShellLocation::Path(nested.clone()));}state.activate_pane(false);
     }
     ready()?;
+    // The batch deliberately includes an already-open path. Exercise two
+    // new tabs with reuse off, then restore the user's reuse policy.
+    let previous_reuse={
+        let mut guard=slot.borrow_mut();let state=guard.as_mut().unwrap();
+        std::mem::replace(&mut state.session.ui.reuse_folder_tabs,false)
+    };
     let before=slot.borrow().as_ref().unwrap().session.tabs.len();
     let right_tabs=slot.borrow().as_ref().unwrap().session.secondary_pane.tabs.len();
     {let slot=slot.borrow();let state=slot.as_ref().unwrap();
@@ -767,6 +779,9 @@ pub(super) fn native_exercise(slot:&Slot,output:&std::path::Path,pump:fn(u64))->
     ready()?;
     {let mut slot=slot.borrow_mut();let state=slot.as_mut().unwrap();
         ensure!(!state.active_pane_right&&state.session.secondary_pane.tabs.len()==right_tabs+2,"batched drop lost a path after the first tab changed its epoch");
+        let right_history=&state.session.secondary_pane.tabs;
+        ensure!(right_history[right_tabs].current().as_path()==Some(right.as_path()) &&
+            right_history[right_tabs+1].current().as_path()==Some(nested.as_path()),"batch opened the wrong folders");
         state.activate_pane(true);let active=state.session.active_tab;unsafe{state.close_group(active,false);}
         state.activate_pane(false);}
     ready()?;
@@ -777,6 +792,7 @@ pub(super) fn native_exercise(slot:&Slot,output:&std::path::Path,pump:fn(u64))->
         let tab=state.layout.tabs.iter().find(|tab|tab.index==state.session.active_tab).context("new tab bounds")?.rect;
         state.double_click(POINT{x:tab.x+8,y:tab.y+tab.height/2});
         ensure!(state.session.tabs.len()==before,"double-click did not close one tab");
+        state.session.ui.reuse_folder_tabs=previous_reuse;
     }
     ready()?;
     {let mut slot=slot.borrow_mut();slot.as_mut().unwrap().toggle_dual_pane();}
