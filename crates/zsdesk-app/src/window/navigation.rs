@@ -1027,12 +1027,18 @@ pub(super) fn window_text(hwnd:HWND)->String {
     }
     #[test]fn repeated_opens_of_active_folder_cannot_strand_the_reveal_queue(){
         let mut state=WindowState::new(ExplorerSession::default(),std::path::PathBuf::from("queue-test.json"),None,false);
+        // Model a completed navigation. An active tab with no shown view
+        // still needs a real Shell host, which this queue-only fixture lacks.
+        state.shown_tab=Some(state.session.active_tab().id);
+        let epoch=state.navigation_epoch;
         for _ in 0..3{
             state.open_requests.push_back(crate::instance::OpenRequest{location:ShellLocation::ThisPc,selection:None,selections:Vec::new()});
         }
         unsafe{state.drain_open_requests();}
         assert!(state.open_requests.is_empty());
         assert!(state.pending.is_none());
+        assert!(state.queued.is_none());
+        assert_eq!(state.navigation_epoch,epoch);
     }
     #[test]fn folder_navigation_retires_results_drop_and_navigation_restrictions(){
         for target in [ShellLocation::ThisPc,ShellLocation::Path(PathBuf::from(r"E:\资料"))]{
