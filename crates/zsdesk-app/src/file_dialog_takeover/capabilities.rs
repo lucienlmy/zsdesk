@@ -78,7 +78,8 @@ fn supported(kind:Option<SelectionKind>,actions:&[Action])->std::result::Result<
 
 /// The original dialog remains the authority for every extra button and
 /// dropdown callback. Never synthesize an IDOK result for those contracts.
-pub(super) fn inspect(dialog:HWND,part:&Parts,kind:SelectionKind,automation:Option<&IUIAutomation>)->std::result::Result<bool,Preservation>{
+pub(super) fn inspect(dialog:HWND,part:&Parts,kind:SelectionKind,automation:Option<&IUIAutomation>,excel:bool)->std::result::Result<bool,Preservation>{
+    let excel=excel && excel::supported_controls(dialog,part,kind);
     let inspected=(||->windows::core::Result<std::result::Result<bool,Preservation>>{
         let primary=unsafe{GetDlgItem(Some(dialog),1)}?;
         let automation=automation.ok_or_else(||windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),"原窗口选择能力不可读取"))?;
@@ -92,7 +93,7 @@ pub(super) fn inspect(dialog:HWND,part:&Parts,kind:SelectionKind,automation:Opti
         let expansion=unsafe{primary.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)}.ok()
             .map(|pattern|unsafe{pattern.CurrentExpandCollapseState()}).transpose()?;
         let primary_dropdown=has_dropdown(unsafe{primary.CurrentControlType()}?==UIA_SplitButtonControlTypeId,expansion.map(|state|state.0));
-        if primary_dropdown{
+        if primary_dropdown && !excel {
             return Ok(Err(Preservation::ConfirmationDropdown));
         }
         let buttons=unsafe{automation.CreatePropertyCondition(UIA_ControlTypePropertyId,&VARIANT::from(UIA_ButtonControlTypeId.0))}?;
@@ -109,11 +110,16 @@ pub(super) fn inspect(dialog:HWND,part:&Parts,kind:SelectionKind,automation:Opti
             if inside_field(automation,&walker,&item,&fields)?{continue;}
             let label=unsafe{item.CurrentName()}?.to_string();
             let is_primary=unsafe{automation.CompareElements(&item,&primary)}?.as_bool();
+            // Excel's split arrow and Tools menu are still reachable through
+            // the dedicated return button. Other confirmation actions, mixed
+            // folder selection and non-Excel dropdowns stay native.
+            if excel && !is_primary && (excel::tools(&label) ||
+                inside_field(automation,&walker,&item,std::slice::from_ref(&primary))?) { continue; }
             if unsafe{automation.CompareElements(&item,&cancel)}?.as_bool(){continue;}
             let bounds=unsafe{item.CurrentBoundingRectangle()}?;
             actions.push(Action{kind:action_kind(&label),primary:is_primary,
                 secondary_confirmation:!is_primary&&same_confirmation_row(primary_bounds,bounds),
-                dropdown:is_primary&&primary_dropdown});
+                dropdown:is_primary&&primary_dropdown&&!excel});
         }
         if !actions.iter().any(|action|action.primary){return Ok(Err(Preservation::InspectionUnavailable));}
         Ok(supported(Some(kind),&actions))

@@ -541,6 +541,59 @@ fn native_drive_picker_checkboxes_switch_and_confirm_boundary() -> Result<()> {
     assert_eq!(ticket.borrow().board.page, Page::Inspect);
     assert!(ticket.borrow().choices().is_empty());
     render(dialog.0, &out, "protected-categories.bmp")?;
+    // Opening an explicitly selected chat folder goes straight to the
+    // read-only months. Neither group nor detail selection grants consent.
+    let chat = out.join("xwechat_files");
+    let files = chat.join("wxid_example/msg/file");
+    for (month, leaf) in [("2025-03", "清单.pdf"), ("2025-03", "说明.docx"),
+        ("2025-02", "照片.jpg"), ("2025-02", "聊天.db")] {
+        fs::create_dir_all(files.join(month))?;
+        fs::write(files.join(month).join(leaf), b"fixture")?;
+    }
+    ticket.borrow_mut().change_folder(chat);
+    wait();
+    {
+        let s = ticket.borrow();
+        assert_eq!(s.board.page, Page::Inspect);
+        assert_eq!(s.board.group_indices().len(), 2);
+        assert!(s.board.group_name(0).contains("2025-03"));
+        assert!(text(s.summary).contains("3 个文件"));
+        assert!(!shown(s.recycle) && s.choices().is_empty());
+    }
+    render(dialog.0, &out, "monthly-attachments.bmp")?;
+    ticket.borrow_mut().open_row(0);
+    cmd(ALL);
+    {
+        let s = ticket.borrow();
+        assert_eq!(s.rows.len(), 2);
+        assert!(s.rows.iter().all(|r| r.is_attachment() && !eligible(r)));
+        assert!(s.choices().is_empty() && !s.checked(0) && !s.checked(1));
+        assert!(!shown(s.recycle) && shown(s.location));
+    }
+    cmd(BACK);
+    cmd(BACK);
+    {
+        let mut state = ticket.borrow_mut();
+        let path = out.join("Windows.old");
+        let mut review = scan::skipped_detail("由系统评估".into());
+        review.inspection = scan::Inspection::Windows;
+        state.board.load(vec![Item {
+            path: path.clone(), sample: path, kind: "Windows.old".into(), count: 1, days: 0,
+            advice: "由系统评估", bytes: 0, review: Some(review),
+        }]);
+        state.results = true;
+        state.show_groups();
+        state.show_other();
+        state.open_row(0);
+        assert_eq!(text(state.location), "打开磁盘清理");
+        assert!(!shown(state.recycle));
+        assert!(state.choices().is_empty());
+    }
+    cmd(BACK);
+    cmd(BACK);
+    cmd(DEMO);
+    wait();
+    cmd(REVIEW);
     // Simulate a long, initially hidden list. Its first row must be on
     // screen and a scroll away must not leave an actionable stale path.
     {

@@ -5,6 +5,7 @@ use std::{ffi::OsString,time::{Duration,Instant}};
 pub(super) const TIMER:usize=26;
 pub(super) struct Pending {
     refresh_after: Option<Instant>,
+    follow_until: Option<Instant>,
     tab:u64,location:ShellLocation,names:Vec<OsString>,rename:bool,rename_requested:Option<Instant>,deadline:Instant,confirm_after:Option<Instant>,confirmed_once:bool,cursor:usize,input:Option<global_search::InputWatch>,
 }
 impl WindowState {
@@ -12,8 +13,11 @@ impl WindowState {
         if names.is_empty(){return;}
         if self.rename_follow.take().is_some() { let _ = unsafe { KillTimer(Some(self.hwnd), super::rename_follow::TIMER) }; }
         let duration=Duration::from_secs(8)+Duration::from_millis((names.len().min(10_000).div_ceil(32)as u64)*50);
+        let wechat = !rename && names.len()==1 && self.current_location().as_path()
+            .is_some_and(crate::explorer_forwarder::wechat_message_folder);
         self.deferred_selection=Some(Pending{tab:self.session.active_tab().id,location:self.current_location().clone(),
-            refresh_after: rename.then(|| Instant::now() + Duration::from_millis(850)),
+            refresh_after: (rename || wechat).then(|| Instant::now() + Duration::from_millis(850)),
+            follow_until: wechat.then(||Instant::now()+Duration::from_secs(6)),
             names,rename,rename_requested:None,deadline:Instant::now()+duration,confirm_after:None,confirmed_once:false,cursor:0,input:global_search::InputWatch::new()});
         unsafe{SetTimer(Some(self.hwnd),TIMER,50,None);}
     }
@@ -81,7 +85,10 @@ impl WindowState {
             let offscreen=matches && count==1 && !self.background_pane && self.browser.as_ref()
                 .is_some_and(|b|b.focused_selection_visible()==Some(false));
             if matches && !offscreen {
-                if request.confirmed_once{return;}
+                // A large WeChat folder can sort again after both initial checks.
+                // Keep checking only this exact, witnessed selection, stop on
+                // input/navigation, and never extend the original deadline.
+                if request.confirmed_once && request.follow_until.is_none_or(|until|Instant::now()>=until){return;}
                 request.confirmed_once=true;
                 request.confirm_after=Some(Instant::now()+Duration::from_millis(700));
                 self.deferred_selection=Some(request);

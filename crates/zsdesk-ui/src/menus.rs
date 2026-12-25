@@ -320,6 +320,7 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
         MenuItemSpec::Separator,
         entry(zsdesk_core::i18n::text("双击关闭标签页"), "double-click-close-tab", true, ui.double_click_close_tab),
         entry(zsdesk_core::i18n::text("右键直接关闭标签页"), "right-click-close-tab", true, ui.right_click_close_tab),
+        entry(zsdesk_core::i18n::text("右键标签栏空白处关闭当前标签"), "right-click-empty-strip-close-tab", true, ui.right_click_empty_strip_close_tab),
         submenu(zsdesk_core::i18n::text("默认在新标签页中打开"), vec![
             entry(zsdesk_core::i18n::text("全部来源"), "open-folders-new-tab", true, sources == NewTabSources::uniform(true)),
             MenuItemSpec::Separator,
@@ -445,6 +446,7 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "dual-pane" => ui.dual_pane = !ui.dual_pane,
         "double-click-close-tab" => ui.double_click_close_tab = !ui.double_click_close_tab,
         "right-click-close-tab" => ui.right_click_close_tab = !ui.right_click_close_tab,
+        "right-click-empty-strip-close-tab" => ui.right_click_empty_strip_close_tab = !ui.right_click_empty_strip_close_tab,
         "open-folders-new-tab" => ui.set_tab_sources(NewTabSources::uniform(ui.tab_sources() != NewTabSources::uniform(true))),
         "open-in-tab-bookmarks" | "open-in-tab-tree" | "open-in-tab-files" | "open-in-tab-address" => {
             let mut sources = ui.tab_sources();
@@ -956,6 +958,20 @@ mod tests {
         assert!(ui.open_folders_in_new_tab);
         assert!(apply_interface_setting(&mut ui, "open-folders-new-tab"));
         assert_eq!(ui, original);
+    }
+
+    #[test]
+    fn empty_strip_close_does_not_change_tab_or_window_close_preferences() {
+        let mut ui = ExplorerUi::default();
+        let original = ui.clone();
+        let id = "right-click-empty-strip-close-tab";
+        assert!(!ui.right_click_empty_strip_close_tab);
+        assert!(nested_ids(&menu(vec![tab_settings(&ui)])).iter().any(|x| x == id));
+        assert!(apply_interface_setting(&mut ui, id));
+        assert!(ui.right_click_empty_strip_close_tab);
+        assert!(!ui.right_click_close_tab && ui.close_window_on_last_tab);
+        assert!(apply_interface_setting(&mut ui, id));
+        assert_eq!(ui,original);
     }
 
     #[test]

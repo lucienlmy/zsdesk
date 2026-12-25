@@ -1,14 +1,20 @@
 //! Explorer may expose the target once before masking and then report an
 //! empty selection while its list is populated. Keep only a witnessed single
 //! child of this candidate's current directory, never a guessed file.
-use super::{same_path, supported_source, EMPTY_STABLE_MS};
+use super::{same_path, supported_source, visibility_guard::LEASE_MS};
 use std::path::{Path, PathBuf};
 
-pub(super) fn message_folder(folder: &Path) -> bool {
+pub(crate) fn message_folder(folder: &Path) -> bool {
     folder.components().any(|part| {
         let name = part.as_os_str();
         name.eq_ignore_ascii_case("xwechat_files") || name.eq_ignore_ascii_case("WeChat Files")
     })
+}
+
+pub(super) fn can_observe_loading(origin: Option<bool>, folder: &Path, items: &[PathBuf]) -> bool {
+    origin.is_some_and(|wechat| wechat || message_folder(folder))
+        && folder.is_absolute()
+        && items.len() == 1 && supported_source(folder,items)
 }
 
 #[derive(Default)]
@@ -31,7 +37,10 @@ impl Selection {
                 let Some((item, at)) = self.last.as_ref() else {
                     return;
                 };
-                if now.saturating_sub(*at) >= EMPTY_STABLE_MS
+                // Empty-view stability is not the lifetime of a witnessed item.
+                // A cold launch or a large monthly folder can take much longer.
+                // The caller still enforces the original window lease deadline.
+                if now.saturating_sub(*at) >= LEASE_MS
                     || !item
                         .parent()
                         .is_some_and(|parent| same_path(parent, folder))
@@ -83,7 +92,7 @@ mod tests {
         observed.observe(dir, &mut other, 1050);
         assert!(other.is_empty());
         observed.observe(dir, &mut vec![file], 1100);
-        observed.observe(dir, &mut other, 1100 + EMPTY_STABLE_MS);
+        observed.observe(dir, &mut other, 1100 + LEASE_MS);
         assert!(other.is_empty());
     }
 
@@ -100,11 +109,30 @@ mod tests {
         observed.observe(dir, &mut latest, 1400);
         assert_eq!(latest, [b.clone()]);
         latest.clear();
-        observed.observe(dir, &mut latest, 1820);
+        observed.observe(dir, &mut latest, 20 + LEASE_MS);
         assert!(latest.is_empty());
-        observed.observe(dir, &mut vec![a.clone()], 1900);
-        observed.observe(dir, &mut vec![a, b], 1910);
-        observed.observe(dir, &mut latest, 1930);
+        observed.observe(dir, &mut vec![a.clone()], LEASE_MS+100);
+        observed.observe(dir, &mut vec![a, b], LEASE_MS+110);
+        observed.observe(dir, &mut latest, LEASE_MS+130);
         assert!(latest.is_empty());
+    }
+
+    #[test]
+    fn transient_file_after_mask_survives_slow_monthly_folder_but_cannot_authorize_close() {
+        let folder=Path::new(r"E:\xwechat_files\wxid_test\msg\file\2026-12");
+        let path=folder.join("定位, 报告.pdf");
+        let single=std::slice::from_ref(&path);
+        assert!(can_observe_loading(Some(false),folder,single));
+        assert!(!can_observe_loading(None,folder,single));
+        assert!(!can_observe_loading(Some(true),folder,&[]));
+        assert!(!can_observe_loading(Some(true),folder,&[PathBuf::from(r"E:\other\a.txt")]));
+        let other=Path::new(r"E:\other");
+        assert!(!can_observe_loading(Some(false),other,&[other.join("a.txt")]));
+        let mut memory=Selection::default();
+        memory.observe(folder,&mut single.to_vec(),100);
+        let mut after=Vec::new();
+        memory.observe(folder,&mut after,4100);
+        assert_eq!(after,single);
+        assert!(memory.recovered);
     }
 }

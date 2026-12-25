@@ -42,7 +42,16 @@ pub(in super::super) struct Action {
     proof: Proof,
 }
 #[derive(Clone, Debug, Default)]
+pub(in super::super) enum Inspection {
+    #[default]
+    Ordinary,
+    Attachments(std::sync::Arc<[(PathBuf, u64)]>),
+    Windows,
+    CadRecovery,
+}
+#[derive(Clone, Debug, Default)]
 pub(in super::super) struct Review {
+    pub inspection: Inspection,
     pub detail: String,
     pub other: Option<PathBuf>,
     pub action: Option<Action>,
@@ -71,6 +80,9 @@ impl Action {
     pub(in super::super) fn caution(&self) -> Option<&'static str> {
         match &self.proof {
             Proof::Maintenance(p) => p.warning(),
+            Proof::Unit(unit) if unit.kind == drive::recoverable::KindOfUnit::JetBrains => {
+                Some("旧版本的缓存或索引将整组回收，再次启动该版本时需要重新索引。")
+            }
             Proof::Unit(_) => {
                 Some("整组缓存将移入回收站，可能需要重新编译或联网下载，请确认无需离线使用。")
             }
@@ -115,6 +127,10 @@ impl Action {
     }
 }
 pub(super) fn open_file(p: &Path, moving: bool) -> Result<(fs::File, Stamp)> {
+    ensure!(
+        !database(p) && !files::recovery_file(p),
+        "数据库或恢复文件受保护"
+    );
     let mut opts = fs::OpenOptions::new();
     opts.read(true)
         .share_mode(if moving { 5 } else { 1 })
@@ -339,7 +355,15 @@ pub(super) fn run_at(
                     versions::insert(&mut groups, path, m, rules);
                 }
             } else if m.is_file() && m.len() > 0 {
-                if mode == Mode::Zip
+                if files::recovery_file(&path) {
+                    if mode == Mode::Versions {
+                        if let Some(row) = files::recovery_hint(path, &m) {
+                            if !job.push(row) {
+                                break 'scan;
+                            }
+                        }
+                    }
+                } else if mode == Mode::Zip
                     && path
                         .extension()
                         .is_some_and(|v| v.eq_ignore_ascii_case("zip"))
@@ -532,6 +556,7 @@ pub(super) fn duplicate_review(path: &Path, keep: &Path, hash: [u8; 32], rules: 
         detail: format!("{}  {}", tr("保留文件"), keep.display()),
         other: (path != keep).then(|| keep.to_owned()),
         action,
+        ..Default::default()
     }
 }
 

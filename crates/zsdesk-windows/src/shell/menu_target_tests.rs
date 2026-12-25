@@ -65,6 +65,32 @@ unsafe extern "system" fn unsupported_ids(window:HWND,message:u32,wp:WPARAM,lp:L
     unsafe{windows::Win32::UI::Shell::DefSubclassProc(window,message,wp,lp)}
 }
 #[test]
+fn rejected_extended_hit_never_captures_a_right_drag_on_a_file()->anyhow::Result<()>{
+    unsafe extern "system" fn reject(window:HWND,message:u32,wp:WPARAM,lp:LPARAM,id:usize,_:usize)->LRESULT{
+        if matches!(message,LVM_HITTEST|LVM_SUBITEMHITTEST) && wp.0==usize::MAX{return LRESULT(-1);}
+        if message==WM_NCDESTROY{let _=unsafe{windows::Win32::UI::Shell::RemoveWindowSubclass(window,Some(reject),id)};}
+        unsafe{windows::Win32::UI::Shell::DefSubclassProc(window,message,wp,lp)}
+    }
+    native_context::private_desktop("drag-compat",||{
+        for owner_data in [false,true]{
+            let fixture=fixture_kind(owner_data)?;
+            ensure!(unsafe{windows::Win32::UI::Shell::SetWindowSubclass(fixture.list,Some(reject),1,0)}.as_bool());
+            select(fixture.list,0);select(fixture.list,2);
+            for row in 0..3{
+                for x in [32,220]{
+                    let pt=row_point(fixture.list,row,x)?;
+                    ensure!(classify(fixture.owner,fixture.list,pt)==ViewMenuTarget::Selection);
+                    ensure!(!gesture_background(fixture.owner,fixture.list,pt),"row {row} was captured");
+                }
+            }
+            ensure!(gesture_background(fixture.owner,fixture.list,packed(fixture.list,POINT{x:40,y:180})?));
+            ensure!(selected(fixture.list)==[0,2],"press changed the drag source");
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn unsupported_stable_ids_and_owner_data_keep_the_exact_msaa_row()->anyhow::Result<()>{
     native_context::private_desktop("menu-compat",||{
     for owner_data in [false,true]{

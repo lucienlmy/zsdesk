@@ -121,7 +121,7 @@ impl WindowState {
         self.folder_sizes.cancel();
         self.browser_source=NEXT_BROWSER_SOURCE.fetch_add(1,Ordering::Relaxed).max(1);
         self.view_hwnd=HWND::default();
-        let panes=Panes{preview:false,details:self.session.ui.show_details && !self.columns.active};
+        let panes=Panes{preview:false,details:self.native_details()};
         let browser=unsafe {
             if cfg!(test) { ExplorerBrowserHost::create_transient_with_source(self.hwnd,win_rect(self.layout.browser),self.modern,panes,self.browser_source) }
             else { ExplorerBrowserHost::create_with_source(self.hwnd,win_rect(self.layout.browser),self.modern,panes,self.browser_source) }

@@ -24,7 +24,15 @@ pub(super) fn label(d: &Disk) -> String {
 pub(super) fn drive_id(d: &Disk) -> usize {
     FIRST + usize::from(drive::root_letter(&d.root).unwrap() - b'A')
 }
-pub(super) const RULE_TEXT:&str="选择本地磁盘或文件夹后开始扫描。选择类别可查看文件明细。\r\n\r\n扩展应用缓存和旧日志\r\n默认关闭。开启后会额外核对设计工具、开发工具和浏览器的旧缓存或日志。扩展项须手动勾选。\r\n\r\n推荐清理\r\n默认勾选符合条件的过期临时文件、日志和已退出应用的旧网页缓存。\r\n\r\n谨慎清理\r\n请按用途手动勾选。安装临时包、旧安装包、着色器和开发缓存回收后可能需要重新下载或编译。请先确认没有正在进行或待继续的安装。经核对的解压包和副本也可单独选择。\r\n\r\n强制保护\r\n系统维护、回收站、开发环境、对照原件和无法核实的项目不会加入清理。受保护的资料、备份、源码和同步目录会被跳过。\r\n\r\n清理前会再次核对。文件将移入回收站，不会自动清空。";
+pub(super) const RULE_TEXT: &str = concat!(
+    "选盘后点类别查看明细。清理前会再次核对，符合条件的文件移入回收站，不自动清空。\r\n\r\n",
+    "推荐清理与谨慎清理\r\n过期临时文件、部分日志和网页缓存默认勾选。安装包、着色器、开发缓存、已核对的 ZIP 和副本需要手选。请先确认安装已结束，并保留离线需要的文件。\r\n\r\n",
+    "扩展应用缓存和旧日志\r\n默认关闭。开启后重新选盘，可手选聊天办公、设计、视频、开发工具及浏览器的旧缓存或日志。请先正常退出相关应用。\r\n\r\n",
+    "聊天附件\r\n微信 3.x 和 4.x、企业微信、QQ、钉钉、飞书只清旧日志、网页缓存和升级包。聊天数据库跳过。图片、视频和文件只统计，在“强制保护”按月查看，也可直接选聊天存储文件夹。\r\n\r\n",
+    "设计与开发\r\nCAD 备份和自动保存只提示。保留草稿、源素材、项目依赖和工具链。Adobe 媒体缓存、旧构建和 JetBrains 旧索引清理后可能需要重建。\r\n\r\n",
+    "系统维护\r\n更新下载、传递优化、错误报告和缩略图由 Windows 处理。在“清理规则”打开 Windows 磁盘清理，选“清理系统文件”核对旧驱动和以前的 Windows 安装。删除 Windows.old 后无法回退系统。\r\n\r\n",
+    "保护目录、同步盘、对照原件、回收站和无法核实的项目不会加入清理。"
+);
 pub(super) fn preferred(item: &Item) -> bool {
     item.review
         .as_ref()
@@ -41,6 +49,18 @@ pub(super) fn drive_row(row: &Item) -> bool {
                 ))
 }
 impl State {
+    pub(super) fn open_disk_cleanup(&self) {
+        if self.batch || self.job.is_some() {
+            return;
+        }
+        if let Err(error) = windows_cleanup_dialog(self.hwnd) {
+            let _ = self.decision(
+                "Windows 磁盘清理",
+                &format!("无法打开系统工具。{error:#}"),
+                false,
+            );
+        }
+    }
     pub(super) fn volume_mode(&self) -> bool {
         matches!(self.mode, Mode::Drive | Mode::Example)
     }
@@ -164,6 +184,52 @@ impl State {
             format!("{free}  ·  {}", self.result_message)
         }
     }
+}
+
+// No saved selection, silent switches, registry changes or direct file operations.
+// Resolve only the installed system copy, independent of PATH and the current folder.
+fn windows_cleanup_dialog(hwnd: HWND) -> Result<()> {
+    use windows::Win32::{
+        System::SystemInformation::GetSystemDirectoryW, UI::Shell::ShellExecuteW,
+    };
+    let mut buffer = [0u16; 32768];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+    ensure!(n > 0 && n < buffer.len(), "无法定位 Windows 系统目录");
+    let system = PathBuf::from(String::from_utf16(&buffer[..n])?);
+    let drive = system
+        .ancestors()
+        .last()
+        .and_then(drive::root_letter)
+        .context("无法核对系统盘")?;
+    let exe = wide(&system.join("cleanmgr.exe").to_string_lossy());
+    let args = wide(&format!("/d {}", char::from(drive)));
+    let result = unsafe {
+        ShellExecuteW(
+            Some(hwnd),
+            w!("open"),
+            PCWSTR(exe.as_ptr()),
+            PCWSTR(args.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as usize <= 32 {
+        let fallback = unsafe {
+            ShellExecuteW(
+                Some(hwnd),
+                w!("open"),
+                w!("ms-settings:storagesense"),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        ensure!(
+            fallback.0 as usize > 32,
+            "请在 Windows 设置中打开“系统 → 存储 → 临时文件”。"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn row_name(row: &Item) -> String {

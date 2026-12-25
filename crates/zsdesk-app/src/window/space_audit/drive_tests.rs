@@ -1,5 +1,7 @@
 use super::*;
 use std::time::Duration;
+#[path = "catalog_tests.rs"]
+mod catalog_tests;
 #[test]
 fn added_web_cache_rules_are_scoped_and_keep_live_apps_and_documents() {
     let f=Fixture::new();

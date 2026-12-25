@@ -254,7 +254,7 @@ impl WindowState{
         let Some(deadline)=self.fast_clearing else{return Ok(true);};
         if self.fast_restore.as_ref().is_some_and(|restore|restore.watch.cancelled.get()){self.discard_fast_restore("input observed while clearing view");}
         let browser=self.browser.as_ref().ok_or_else(||windows::core::Error::from_hresult(windows::core::HRESULT(0x8000000Au32 as i32)))?;
-        let snapshot=browser.search_items_snapshot();
+        let snapshot=browser.search_clear_snapshot(self.fast_restore.is_some());
         match snapshot{
             Ok((items,selected,revision))=>{
                 #[cfg(test)]eprintln!("search clear settle: items={items:?} selected={selected:?} revision={revision}");
@@ -321,6 +321,14 @@ impl WindowState{
             unsafe{SetTimer(Some(self.hwnd),TIMER_FAST_SEARCH,30,None);}
         }
     }
+    fn fail_fast_refresh(&mut self,error:windows::core::Error){
+        let message=zsdesk_core::tr_format!("无法刷新搜索结果：{error}", error=error);
+        self.cancel_fast_search();
+        let controls=self.search_controls_mut();
+        controls.busy=false;
+        controls.error=Some(message.clone());
+        self.show_message(message);
+    }
     pub(super) fn poll_fast_search(&mut self){
         if self.fast_generation==0 || !matches!(self.current_location(),ShellLocation::Search{..}){
             let events=self.fast_search.as_ref().map(|engine|engine.poll()).unwrap_or_default();
@@ -329,6 +337,7 @@ impl WindowState{
             }
             return;
         }
+        self.sync_search_sort();
         if self.fast_events.is_empty(){if let Some(engine)=&self.fast_search{self.fast_events.extend(engine.poll());}}
         let Some(mut event)=self.fast_events.pop_front()else{self.restore_fast_selection();return;};
         if event.generation==self.fast_generation{
@@ -336,7 +345,7 @@ impl WindowState{
                 match self.finish_fast_clear(){
                     Ok(true)=>{},
                     Ok(false)=>{self.fast_events.push_front(event);unsafe{SetTimer(Some(self.hwnd),TIMER_FAST_SEARCH,30,None);}return;},
-                    Err(error)=>{self.cancel_fast_search();self.show_message(zsdesk_core::tr_format!("无法刷新搜索结果：{error}", error=error));return;},
+                    Err(error)=>{self.fail_fast_refresh(error);return;},
                 }
             }
             if event.reset || self.fast_reset_pending{
@@ -348,7 +357,7 @@ impl WindowState{
                     Err(error) if error.code().0 as u32==0x8000000A=>{
                         self.fast_events.push_front(event);unsafe{SetTimer(Some(self.hwnd),TIMER_FAST_SEARCH,30,None);}return;
                     },
-                    Err(error)=>{self.cancel_fast_search();self.show_message(zsdesk_core::tr_format!("无法刷新搜索结果：{error}", error=error));return;},
+                    Err(error)=>{self.fail_fast_refresh(error);return;},
                 }
             }
             self.pending_selection_valid();

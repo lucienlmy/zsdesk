@@ -18,7 +18,7 @@ fn pump(ms:u64){
         thread::sleep(Duration::from_millis(3));
     }
 }
-fn png(factory:&IWICImagingFactory,path:&Path,width:u32,height:u32,pixels:&[u8])->Result<()>{
+pub(super) fn png(factory:&IWICImagingFactory,path:&Path,width:u32,height:u32,pixels:&[u8])->Result<()>{
     let stream=unsafe{factory.CreateStream()}?;let name=wide(&path.to_string_lossy());
     unsafe{stream.InitializeFromFilename(PCWSTR(name.as_ptr()),GENERIC_WRITE.0)}?;
     let encoder=unsafe{factory.CreateEncoder(&GUID_ContainerFormatPng,std::ptr::null())}?;
@@ -144,6 +144,24 @@ fn frame(factory:&IWICImagingFactory,output:&Path,folder:&Path,dark:bool,icon:i3
     {slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().set_checkboxes(false)?;}
     let shell=current()?;let view:IFolderView2=shell.cast()?;
     if marked{
+        let list=size_units::find_list(unsafe{shell.GetWindow()}?).context("missing thumbnail list")?;
+        // Reproduce a previously inflated Shell cell and a later layout reset.
+        for _ in 0..2 {
+            unsafe { SendMessageW(list,LVM_SETICONSPACING,None,Some(LPARAM(1580 | (1370 << 16)))); }
+            for _ in 0..32 { slot.borrow_mut().as_mut().unwrap().poll_folder_sizes_inner(); }
+            pump(100);
+            let spacing=unsafe{SendMessageW(list,LVM_GETITEMSPACING,Some(WPARAM(0)),None)}.0 as u32;
+            let dpi=unsafe{GetDpiForWindow(list)}.max(96);
+            ensure!((spacing & 0xffff) <= scale(320,dpi) as u32 && (spacing>>16) <= scale(420,dpi) as u32,
+                "oversize cell persisted: {spacing:#x}");
+            let mut client=RECT::default();unsafe{GetClientRect(list,&mut client)}?;
+            for i in 0..4 {
+                let mut rect=RECT{left:LVIR_ICON as i32,..Default::default()};
+                ensure!(unsafe{SendMessageW(list,LVM_GETITEMRECT,Some(WPARAM(i)),Some(LPARAM((&mut rect as *mut RECT) as isize)))}.0!=0
+                    && rect.right>0 && rect.left<client.right && rect.bottom>0 && rect.top<client.bottom,
+                    "thumbnail {i} outside viewport: {rect:?} in {client:?}");
+            }
+        }
         let until=Instant::now()+Duration::from_secs(12);
         loop{
             pump(50);

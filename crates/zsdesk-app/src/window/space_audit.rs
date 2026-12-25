@@ -352,6 +352,7 @@ impl State {
             return;
         }
         let selected = self.selection();
+        self.location_caption(selected);
         let other = selected
             .and_then(|x| x.review.as_ref()?.other.as_ref())
             .is_some();
@@ -530,12 +531,18 @@ impl State {
         };
         set(self.detail, &message);
     }
+    fn location_caption(&self, row: Option<&Item>) {
+        set(self.location, if row.is_some_and(Item::windows_cleanup) {
+            "打开磁盘清理"
+        } else { "打开所在位置" });
+    }
     fn sync_visible_detail(&mut self){
         let current=self.visible_index();
         if current==self.last_visible{return;}
         self.last_visible=current;
         self.show_row_detail();
         let selected=current.and_then(|i|self.rows.get(i));
+        self.location_caption(selected);
         let detail=matches!(self.board.page,Page::Files(_)|Page::Issues);
         let can_locate=detail||!self.batch;
         visible(self.location,can_locate&&selected.is_some_and(|row|!detail||row.advice!="不自动清空"));
@@ -828,7 +835,9 @@ impl State {
                     parent.file_name().unwrap_or_default().to_string_lossy(),
                     r.path.file_name().unwrap_or_default().to_string_lossy()
                 )
-            } else if eligible(r) && matches!(self.board.page, Page::Files(_)) {
+            } else if r.windows_cleanup() {
+                r.kind.clone()
+            } else if (eligible(r) || r.is_attachment()) && matches!(self.board.page, Page::Files(_)) {
                 r.path
                     .file_name()
                     .unwrap_or_default()
@@ -882,7 +891,9 @@ impl State {
                 reason
             },
         );
-        if self.board.page == Page::Issues {
+        if r.windows_cleanup() && r.bytes == 0 {
+            list::cell(self.table, index, 2, "由系统评估");
+        } else if self.board.page == Page::Issues {
             list::cell(self.table, index, 2, "—");
         } else {
             list::cell(self.table, index, 2, &size(r.bytes));
@@ -1046,6 +1057,10 @@ impl State {
         let Some(row) = self.rows.get(index) else {
             return;
         };
+        if row.windows_cleanup() {
+            self.open_disk_cleanup();
+            return;
+        }
         if row.advice == "不自动清空" {
             set(
                 self.status,
@@ -1176,6 +1191,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         let on=scan::extended_apps(&state.profile);
                         let items=vec![
                             zsdesk_ui::menus::entry(tr("扩展应用缓存和旧日志"),"extra",state.job.is_none()&&!state.batch,on),
+                            zsdesk_ui::menus::entry(tr("Windows 磁盘清理（旧驱动、Windows.old）…"),"windows",state.job.is_none()&&!state.batch,false),
                             zsdesk_ui::menus::item(tr("查看清理规则…"),"help")
                         ];
                         let mut rect=RECT::default();
@@ -1189,6 +1205,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                                     Err(e)=>set(state.notice,&e.to_string()),
                                 }
                             }
+                            Some("windows") if state.job.is_none() && !state.batch => state.open_disk_cleanup(),
                             Some("help")=>if let Err(e)=state.decision("清理规则",controls::RULE_TEXT,false){set(state.notice,&e.to_string());},
                             _=>{}
                         }

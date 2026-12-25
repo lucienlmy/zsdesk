@@ -43,7 +43,12 @@ fn list_hit(window:HWND,point:POINT)->Option<Hit>{
     let message=if report{LVM_SUBITEMHITTEST}else{LVM_HITTEST};
     // Request group metadata as well, so a group heading never masquerades as
     // blank file space. Report-view subitems are part of the same file row.
-    let result=unsafe{SendMessageW(window,message,Some(windows::Win32::Foundation::WPARAM(usize::MAX)),Some(LPARAM((&mut info as*mut LVHITTESTINFO)as isize)))}.0;
+    let mut result=unsafe{SendMessageW(window,message,Some(windows::Win32::Foundation::WPARAM(usize::MAX)),Some(LPARAM((&mut info as*mut LVHITTESTINFO)as isize)))}.0;
+    if result<0 && info.flags.0==0 {
+        // Older providers can reject the extended query without setting
+        // flags. Retry the ordinary subitem hit before declaring empty space.
+        result=unsafe{SendMessageW(window,message,None,Some(LPARAM((&mut info as*mut LVHITTESTINFO)as isize)))}.0;
+    }
     let index=if result>=0{info.iItem}else{-1};
     if info.flags.0&LVHT_EX_GROUP.0!=0{return Some(Hit::plain(ViewMenuTarget::NativeControl));}
     let mut hit=Hit::plain(if index>=0{ViewMenuTarget::Selection}else{ViewMenuTarget::Background});
@@ -55,7 +60,7 @@ fn list_hit(window:HWND,point:POINT)->Option<Hit>{
 fn automation_point_hit(automation:&IUIAutomation,point:POINT)->Option<Hit>{
     let mut element=unsafe{automation.ElementFromPoint(point)}.ok()?;
     let walker=unsafe{automation.ControlViewWalker()}.ok()?;
-    for _ in 0..8{
+    for depth in 0..8{
         let kind=unsafe{element.CurrentControlType()}.ok()?;
         if [UIA_HeaderItemControlTypeId,UIA_HeaderControlTypeId,UIA_EditControlTypeId,UIA_ScrollBarControlTypeId].contains(&kind){
             return Some(Hit::plain(ViewMenuTarget::NativeControl));
@@ -64,7 +69,11 @@ fn automation_point_hit(automation:&IUIAutomation,point:POINT)->Option<Hit>{
             let _:IUIAutomationSelectionItemPattern=unsafe{element.GetCurrentPatternAs(UIA_SelectionItemPatternId)}.ok()?;
             let mut hit=Hit::plain(ViewMenuTarget::Selection);hit.automation=Some(element);return Some(hit);
         }
-        if [UIA_ListControlTypeId,UIA_DataGridControlTypeId,UIA_WindowControlTypeId].contains(&kind){break;}
+        if [UIA_ListControlTypeId,UIA_DataGridControlTypeId].contains(&kind){
+            // A descendant without a selection pattern can still be a file cell.
+            return (depth==0).then(||Hit::plain(ViewMenuTarget::Background));
+        }
+        if kind==UIA_WindowControlTypeId{break;}
         element=unsafe{walker.GetParentElement(&element)}.ok()?;
     }
     None
@@ -183,13 +192,34 @@ fn pointer_hit(view:HWND,source:HWND,position:LPARAM)->Hit{
     let window=unsafe{WindowFromPoint(point)};
     if (window==view || unsafe{IsChild(view,window)}.as_bool()) && class(window)=="DirectUIHWND" {
         if let Ok(ui)=unsafe{CoCreateInstance::<_,IUIAutomation>(&CUIAutomation,None,CLSCTX_INPROC_SERVER)}{
-            if let Some(resolved)=automation_point_hit(&ui,point){return resolved;}
+            if let Some(resolved)=automation_point_hit(&ui,point).filter(|h|h.target!=ViewMenuTarget::Background){return resolved;}
         }
     }
     hit
 }
 
 pub(super) fn classify(view:HWND,source:HWND,position:LPARAM)->ViewMenuTarget{pointer_hit(view,source,position).target}
+
+/// Capturing a press prevents the native control from starting an OLE drag.
+/// A container-only MSAA answer or a failed point query is not sufficient.
+pub fn gesture_background(view:HWND,source:HWND,position:LPARAM)->bool{
+    if position.0 == -1 {return false;}
+    let point=POINT{x:position.0 as i16 as i32,y:(position.0>>16)as i16 as i32};
+    if class(source)=="SysListView32" {
+        if !list_hit(source,point).is_some_and(|hit|hit.target==ViewMenuTarget::Background){return false;}
+        // Some owner-data/grouped lists reject the extended (-1) query.
+        let mut client=point;
+        if !unsafe{ScreenToClient(source,&mut client)}.as_bool(){return false;}
+        let mut info=LVHITTESTINFO{pt:client,iItem:-1,..Default::default()};
+        let hit=unsafe{SendMessageW(source,LVM_HITTEST,None,Some(LPARAM((&mut info as *mut LVHITTESTINFO)as isize)))};
+        return hit.0<0 && info.flags.0&LVHT_NOWHERE.0!=0;
+    }
+    if locate(view,source,position).target!=ViewMenuTarget::Background{return false;}
+    let window=unsafe{WindowFromPoint(point)};
+    if class(window)!="DirectUIHWND" || (window!=view && !unsafe{IsChild(view,window)}.as_bool()){return false;}
+    unsafe{CoCreateInstance::<_,IUIAutomation>(&CUIAutomation,None,CLSCTX_INPROC_SERVER)}.ok()
+        .and_then(|ui|automation_point_hit(&ui,point)).is_some_and(|hit|hit.target==ViewMenuTarget::Background)
+}
 
 /// Return only the exact row under the pointer. Do not update selection or
 /// fall back to the previous selection when an accessibility lookup fails.

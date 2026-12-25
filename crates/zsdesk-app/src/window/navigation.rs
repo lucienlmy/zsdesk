@@ -93,6 +93,44 @@ fn leaves_results(role:BrowserRole,pending_search:bool,target:&ShellLocation)->b
     !matches!(target,ShellLocation::Search{..})&&(role==BrowserRole::Results||pending_search)
 }
 
+// Opening Network can leave ExplorerBrowser waiting for a provider indefinitely.
+// Recognize the namespace by its parsing identity, not its localized title.
+fn network_destination(location: &ShellLocation) -> bool {
+    match location {
+        ShellLocation::Shell { parsing_name, .. } => {
+            let name = parsing_name.get(..6).filter(|p| p.eq_ignore_ascii_case("shell:"))
+                .map_or(parsing_name.as_str(), |_| &parsing_name[6..]);
+            let head = name.split(['\\','/']).next().unwrap_or_default();
+            head.eq_ignore_ascii_case("NetworkPlacesFolder")
+                || head.eq_ignore_ascii_case("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}")
+                || name.starts_with(r"\\") || has_prefix(name,"smb://")
+        }
+        ShellLocation::Path(path) => {
+            use std::path::{Component,Prefix};
+            match path.components().next() {
+                Some(Component::Prefix(prefix)) => match prefix.kind() {
+                    Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+                    Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                        // Only ask for the drive type; never probe a share or a file.
+                        let root=[letter as u16,58,92,0];
+                        unsafe {windows::Win32::Storage::FileSystem::GetDriveTypeW(PCWSTR(root.as_ptr()))==4}
+                    }
+                    _ => false,
+                },
+                // Some namespace providers return a bare server as a path
+                // rather than a Shell item. It has no UNC share component yet.
+                _ => path.as_os_str().as_encoded_bytes().starts_with(b"\\\\"),
+            }
+        }
+        _ => false,
+    }
+}
+
+fn supersedes_network(pending: Option<&NavigationRequest>, target: &ShellLocation) -> bool {
+    pending.is_some_and(|p| !shell_registration::same_location(p.tab.current(),target)
+        && network_destination(p.tab.current()))
+}
+
 impl WindowState {
     pub(super) fn navigation_tree_options(&self)->zsdesk_windows::shell::NamespaceTreeOptions {
         zsdesk_windows::shell::NamespaceTreeOptions{show_libraries:self.session.ui.navigation_show_libraries,show_recycle_bin:self.session.ui.navigation_show_recycle_bin,
@@ -100,10 +138,17 @@ impl WindowState {
             spacing:self.session.ui.navigation_spacing,style:self.session.ui.navigation_style}
     }
     pub(super) fn rebuild_navigation_tree(&mut self) {
-        self.tree=None;
-        if !self.session.ui.show_tree{self.relayout();self.position_children();return;}
+        // An outstanding Shell menu or enumeration can keep an unadvised
+        // control alive. It must not intercept input meant for its successor.
+        let _ = unsafe { KillTimer(Some(self.hwnd),TIMER_NAV_TREE) };
+        super::navigation_menu::cancel(self.hwnd);
+        if let Some(old)=self.tree.take(){old.set_visible(false);}
+        if !self.session.ui.show_tree {self.relayout();self.position_children();return;}
         match unsafe{NamespaceTreeHost::create_with_options(self.hwnd,win_rect(self.layout.tree),self.current_location(),self.navigation_tree_options())} {
-            Ok(tree)=>{super::navigation_menu::attach(self.hwnd,&tree,&self.config_path);self.tree=Some(tree);self.theme_children();self.relayout();self.position_children();},
+            Ok(tree)=>{
+                super::navigation_menu::attach(self.hwnd,&tree,&self.config_path);
+                self.tree=Some(tree);self.theme_children();self.relayout();self.position_children();
+            },
             Err(error)=>self.show_message(zsdesk_core::tr_format!("无法更新导航窗格：{error}", error=error)),
         }
     }
@@ -147,7 +192,8 @@ impl WindowState {
     }
     pub(super) unsafe fn open_requested(&mut self,request:crate::instance::OpenRequest){
         self.activate_existing_folder_pane(&request.location);
-        if let Some(pending) = &mut self.pending {
+        let interrupt=supersedes_network(self.pending.as_ref(),&request.location);
+        if let Some(pending) = self.pending.as_mut().filter(|_|!interrupt) {
             if self.open_requests.back().is_some_and(|last| last.repeats(&request)) { return; }
             // A late /select can refine the initial folder while it is still
             // navigating. Never attach it to a superseded tab or another pane.
@@ -166,6 +212,12 @@ impl WindowState {
         let index=self.session.tabs.iter().position(|t|shell_registration::same_location(t.current(),&request.location));
         if index==Some(self.session.active_tab){
             let names=if request.selections.is_empty(){request.selection.into_iter().collect()}else{request.selections};
+            if interrupt || self.shown_tab!=Some(self.session.active_tab().id) {
+                let mut next=NavigationRequest::new(self.session.active_tab().clone());
+                next.selection=names;
+                unsafe{self.request_navigation(next);}
+                return;
+            }
             if !names.is_empty() && self.pending_reveal_names().as_ref() != Some(&names) {
                 self.defer_selection(names,false);
             }
@@ -218,11 +270,15 @@ impl WindowState {
         self.folder_sizes.cancel();
         if !self.background_pane {self.end_address_edit();}
         let leaving_results=leaves_results(self.browser_role,self.pending.as_ref().is_some_and(|p|matches!(p.tab.current(),ShellLocation::Search{..})),request.tab.current());
-        if self.pending.is_some()&&!leaving_results {self.queued=Some(request);return;}
-        if leaving_results {
+        let interrupt_network=supersedes_network(self.pending.as_ref(),request.tab.current());
+        if self.pending.is_some()&&!leaving_results&&!interrupt_network {self.queued=Some(request);return;}
+        if leaving_results || interrupt_network || self.browser.is_none() {
             // ResultsFolder can retain NAVIGATEONCE and a pending FillFromObject
             // completion. Retire its event source instead of waiting for it.
             self.pending=None;self.queued=None;
+            // A new source ID isolates all late success/failure callbacks
+            // from the abandoned network view, including in a split window.
+            if interrupt_network { self.shown_tab=None; }
             self.cancel_fast_search();
             let _=unsafe{KillTimer(Some(self.hwnd),TIMER_SEARCH)};
             if let Err(error)=self.reset_browser_host(){self.show_message(zsdesk_core::tr_format!("无法打开文件夹：{error}", error=error));return;}
@@ -250,7 +306,11 @@ impl WindowState {
             browser.set_results_columns(saved.search_results.clone(),saved.search_results_dpi);
         } }
         let result=self.browser.as_ref().map(|b|unsafe {b.navigate(&target)});
-        if !matches!(result,Some(Ok(()))) {unsafe {self.navigation_failed();}return;}
+        match result {
+            Some(Ok(())) => {}
+            Some(Err(error)) => { unsafe {self.navigation_error(Some(error));} return; }
+            None => { unsafe {self.navigation_failed();} return; }
+        }
         unsafe {self.update_address();}
     }
     pub(super) unsafe fn navigate_current(&mut self) {
@@ -278,7 +338,12 @@ impl WindowState {
         // hundreds of selected PIDLs just to discard them stalls Enter/Up.
         let mut tab=self.session.active_tab().clone();
         let replacing_pending_search=self.pending.as_ref().is_some_and(|p|matches!(p.tab.current(),ShellLocation::Search{..}));
-        if tab.navigate(location)||replacing_pending_search {unsafe {self.request_navigation(NavigationRequest{from_tree,..NavigationRequest::new(tab)});}}
+        let interrupt_network=supersedes_network(self.pending.as_ref(),&location)
+            || supersedes_network(self.queued.as_ref(),&location);
+        let not_shown=self.pending.is_none() && self.shown_tab!=Some(tab.id);
+        if tab.navigate(location)||replacing_pending_search||interrupt_network||not_shown||self.browser.is_none() {
+            unsafe {self.request_navigation(NavigationRequest{from_tree,..NavigationRequest::new(tab)});}
+        }
     }
     pub(super) unsafe fn navigation_completed(&mut self,location:ShellLocation) {
         // A posted Shell completion can arrive after the live view has moved on.
@@ -305,6 +370,11 @@ impl WindowState {
         let completed_request=self.pending.is_some();
         let completed_tab = self.pending.as_ref().map(|request| request.tab.id).or(self.shown_tab);
         let active_completion = completed_tab == Some(self.session.active_tab().id);
+        if completed_request && active_completion && !self.background_pane && self.queued.is_none()
+            && self.navigation_notice.take().is_some_and(|notice| notice==self.status) {
+            let _=unsafe{KillTimer(Some(self.hwnd),TIMER_MESSAGE)};
+            self.status.clear();
+        }
         let location=self.pending.as_ref().map(|p|p.tab.current()).filter(|l|matches!(l,ShellLocation::Search{..})).cloned().unwrap_or(location);
         // The Shell can complete a navigation using a canonical GUID instead
         // of the alias originally requested, or navigate without a pending tab.
@@ -429,10 +499,27 @@ impl WindowState {
         else {unsafe{self.drain_open_requests();}}
     }
     pub(super) unsafe fn navigation_failed(&mut self) {
+        unsafe { self.navigation_error(None); }
+    }
+    pub(super) unsafe fn navigation_error(&mut self, error:Option<windows::core::Error>) {
+        let Some(request)=self.pending.take() else {return;};
         self.navigation_epoch=self.navigation_epoch.wrapping_add(1);
         self.cancel_fast_search();self.browser_role=BrowserRole::Ordinary;
-        let failed=self.pending.take().map(|p|p.tab.current().address()).unwrap_or_default();
-        self.show_message(zsdesk_core::tr_format!("无法打开：{failed}", failed=failed));
+        if self.queued.is_none() {
+            let target=request.tab.current();
+            let failed=target.address();
+            let network=network_destination(target);
+            let code=error.as_ref().map(|e|e.code().0);
+            diagnostics::record("navigation",if network{"network-open-failed"}else{"open-failed"},code);
+            let message=match error {
+                Some(error) => format!("0x{:08X}  {}  ·  {}",error.code().0 as u32,
+                    error.message(),zsdesk_core::tr_format!("无法打开：{failed}",failed=failed)),
+                None if network => zsdesk_core::tr_format!("Windows 无法打开网络位置：{failed}",failed=failed),
+                None => zsdesk_core::tr_format!("无法打开：{failed}",failed=failed),
+            };
+            self.show_message(message);
+            self.navigation_notice=Some(self.status.clone());
+        }
         if self.queued.is_none() {
             if let Some(index)=self.session.tabs.iter().position(|t|Some(t.id)==self.shown_tab) {self.session.active_tab=index;
                 if self.columns.active&&!self.background_pane{self.restore_folder_layout();}
@@ -478,6 +565,10 @@ impl WindowState {
     pub(super) unsafe fn select_tab(&mut self,index:usize) {
         if index>=self.session.tabs.len(){return;}
         if index==self.session.active_tab{
+            if supersedes_network(self.pending.as_ref(),self.current_location())
+                || (self.pending.is_none() && self.shown_tab!=Some(self.session.active_tab().id)) {
+                unsafe { self.navigate_current(); }
+            }
             if self.side_tab_first.take().is_some(){self.side_tab_wheel=0;self.relayout();self.invalidate_rect(self.layout.tab_panel);}
             return;
         }
@@ -661,6 +752,13 @@ fn parse_address_with(text:&str,lookup:impl Fn(&str)->Option<String>)->Option<Sh
         let host=text[6..].split(['/','\\']).next().unwrap_or("FTP").rsplit('@').next().unwrap_or("FTP").to_string();
         return Some(ShellLocation::Shell{pidl:None, parsing_name:text.into(),title:host});
     }
+    // Windows filesystem APIs tolerate mixed separators but the Shell parser
+    // used for navigation can reject the same NAS path. Preserve verbatim paths.
+    let normalized;
+    let text=if (text.starts_with(r"\\") || text.starts_with("//")) && text.contains('/')
+        && !text.starts_with(r"\\?\") && !text.starts_with(r"\\.\") {
+        normalized=text.replace('/',"\\"); normalized.as_str()
+    } else {text};
     let server = text.strip_prefix(r"\\").or_else(|| {
         text.get(..6).filter(|prefix| prefix.eq_ignore_ascii_case("smb://")).map(|_| &text[6..])
     });
@@ -708,7 +806,36 @@ pub(super) fn expand_environment(text:&str,lookup:impl Fn(&str)->Option<String>)
 pub(super) fn smb_to_unc(text:&str)->Option<PathBuf> {
     let rest=strip_scheme(text,&["smb://"])?;
     let rest=rest.trim_matches('/');
-    (!rest.is_empty()).then(||PathBuf::from(format!(r"\\{}",rest.replace('/',"\\"))))
+    if rest.is_empty() {return None;}
+    // A copied SMB URL can encode spaces or UTF-8 characters. Decode only
+    // within path components, never turn escaped bytes into new separators.
+    let mut components=rest.split(['/', '\\']);
+    let mut unc=format!(r"\\{}",components.next()?);
+    for part in components.filter(|v|!v.is_empty()) {
+        unc.push('\\');
+        unc.push_str(&decode_smb_component(part));
+    }
+    Some(PathBuf::from(unc))
+}
+fn decode_smb_component(part:&str)->std::borrow::Cow<'_,str>{
+    if !part.contains('%'){return part.into();}
+    let bytes=part.as_bytes();
+    let mut result=Vec::with_capacity(bytes.len());
+    let mut at=0;
+    while at<bytes.len(){
+        if bytes[at]==b'%' {
+            if let Some(value)=part.get(at+1..at+3).filter(|v|v.bytes().all(|b|b.is_ascii_hexdigit()))
+                .and_then(|v|u8::from_str_radix(v,16).ok())
+                .filter(|v| !matches!(*v,0|b'/'|b'\\'|b':')) {
+                result.push(value);at+=3;continue;
+            }
+        }
+        result.push(bytes[at]);at+=1;
+    }
+    match String::from_utf8(result) {
+        Ok(decoded) if !matches!(decoded.as_str(),"."|"..") => decoded.into(),
+        _=>part.into(),
+    }
 }
 
 /// `sftp://user@host:port/path` (or `ssh://`) → SSHFS-Win path
@@ -791,6 +918,18 @@ pub(super) fn window_text(hwnd:HWND)->String {
         assert!(matches!(expand_environment(r"C:\plain",lookup),std::borrow::Cow::Borrowed(_)));
     }
     #[test] fn remote_addresses_map_to_shell_and_unc() {
+        for text in [r"\\NAS/共享/项目 A","//NAS/共享/项目 A","smb://NAS/%E5%85%B1%E4%BA%AB/项目%20A"] {
+            let location=parse_address(text).unwrap();
+            assert_eq!(location.address(),r"\\NAS\共享\项目 A");
+            assert!(network_destination(&location));
+        }
+        assert_eq!(parse_address(r"\\NAS\share\A%20B").unwrap().address(),r"\\NAS\share\A%20B");
+        assert_eq!(smb_to_unc("smb://host/share/%2e%2e/a%2Fb/%5C/%00").unwrap().as_os_str(),
+            r"\\host\share\%2e%2e\a%2Fb\%5C\%00");
+        assert!(network_destination(&parse_address("shell:NetworkPlacesFolder").unwrap()));
+        assert!(network_destination(&parse_address(r"\\NAS").unwrap()));
+        assert!(!network_destination(&ShellLocation::ThisPc));
+        assert!(!network_destination(&parse_address("shell:Downloads").unwrap()));
         assert!(matches!(parse_address("ftp://user@ftp.example.com/pub"),Some(ShellLocation::Shell{title,..}) if title=="ftp.example.com"));
         assert_eq!(parse_address("smb://nas/共享/文档"),Some(ShellLocation::Path(PathBuf::from(r"\\nas\共享\文档"))));
         assert_eq!(sftp_to_unc("sftp://dev@10.0.0.5/var/log"),Some(PathBuf::from(r"\\sshfs.r\dev@10.0.0.5\var\log")));
@@ -798,6 +937,21 @@ pub(super) fn window_text(hwnd:HWND)->String {
         assert_eq!(sftp_to_unc("sftp://host:22/"),Some(PathBuf::from(r"\\sshfs.r\host")));
         assert_eq!(sftp_to_unc("sftp://"),None);
         assert_eq!(sftp_to_unc(r"C:\sftp"),None);
+    }
+    #[test]
+    fn network_interrupt_only_supersedes_a_different_target() {
+        let local=ShellLocation::ThisPc;
+        for name in [r"\\nas\共享",r"\\NAS",r"\\?\UNC\nas\share\dir",
+            "shell:NetworkPlacesFolder","shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
+            r"::{f02c1a0d-be21-4350-88b0-7367fc96ef3c}\server"] {
+            let location=parse_address(name).unwrap();
+            let pending=NavigationRequest::new(ExplorerTab::new(7,location.clone()));
+            assert!(supersedes_network(Some(&pending),&local),"{name}");
+            assert!(!supersedes_network(Some(&pending),&location),"{name}");
+        }
+        let ordinary=NavigationRequest::new(ExplorerTab::new(1,local.clone()));
+        assert!(!supersedes_network(Some(&ordinary),&parse_address("shell:Downloads").unwrap()));
+        assert!(!supersedes_network(None,&local));
     }
 }
 

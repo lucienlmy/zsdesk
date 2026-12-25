@@ -33,6 +33,9 @@ unsafe extern "system" fn offscreen(code:i32,wp:WPARAM,lp:LPARAM)->windows::Win3
     fn OnOverwrite(&self,_:Ref<IFileDialog>,_:Ref<IShellItem>)->windows::core::Result<FDE_OVERWRITE_RESPONSE>{Ok(FDEOR_DEFAULT)}
 }
 pub(super) fn original(directory:PathBuf,ready:mpsc::Sender<isize>,kind:SelectionKind,accept_label:Option<&str>,with_filters:bool)->Result<(Vec<PathBuf>,u32,bool)>{
+    original_with_format(directory,ready,kind,accept_label,with_filters,None)
+}
+fn original_with_format(directory:PathBuf,ready:mpsc::Sender<isize>,kind:SelectionKind,accept_label:Option<&str>,with_filters:bool,excel_multi:Option<bool>)->Result<(Vec<PathBuf>,u32,bool)>{
     let hook=unsafe{SetWindowsHookExW(WH_CBT,Some(offscreen),None,GetCurrentThreadId())}?;struct Hook(HHOOK);impl Drop for Hook{fn drop(&mut self){let _=unsafe{UnhookWindowsHookEx(self.0)};}}let _hook=Hook(hook);
     unsafe{OleInitialize(None)}?;struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{OleUninitialize();}}}let _apartment=Apartment;
     let dialog:IFileOpenDialog=unsafe{CoCreateInstance(&FileOpenDialog,None,CLSCTX_INPROC_SERVER)}?;
@@ -42,12 +45,88 @@ pub(super) fn original(directory:PathBuf,ready:mpsc::Sender<isize>,kind:Selectio
     unsafe{dialog.SetOptions(if kind.folders(){FOS_PICKFOLDERS|FOS_PATHMUSTEXIST|FOS_FORCEFILESYSTEM}else{FOS_ALLOWMULTISELECT|FOS_FILEMUSTEXIST|FOS_FORCEFILESYSTEM})?;dialog.SetFolder(&folder)?;
         dialog.SetTitle(w!("ZSDesk Original Picker Test"))?;
         if let Some(label)=accept_label{dialog.SetOkButtonLabel(PCWSTR(wide(label).as_ptr()))?;}
-        if with_filters{dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC{pszName:w!("文本文件"),pszSpec:w!("*.txt")},Common::COMDLG_FILTERSPEC{pszName:w!("所有文件"),pszSpec:w!("*.*")}])?;}}
+        if let Some(multi)=excel_multi {
+            if !multi { dialog.SetOptions(FOS_FILEMUSTEXIST|FOS_FORCEFILESYSTEM|FOS_DONTADDTORECENT)?; }
+            dialog.SetFileTypes(&[
+                Common::COMDLG_FILTERSPEC{pszName:w!("All Excel Files"),pszSpec:w!("*.xlsx;*.xlsm;*.xlsb;*.xls;*.csv")},
+                Common::COMDLG_FILTERSPEC{pszName:w!("Excel Workbook"),pszSpec:w!("*.xlsx")},
+                Common::COMDLG_FILTERSPEC{pszName:w!("All Files"),pszSpec:w!("*.*")}])?;
+            let custom:IFileDialogCustomize=dialog.cast()?;
+            custom.EnableOpenDropDown(701)?;
+            custom.AddControlItem(701,10,w!("Open"))?;
+            custom.AddControlItem(701,11,w!("Open Read-Only"))?;
+            custom.AddControlItem(701,12,w!("Open and Repair"))?;
+            custom.AddMenu(702,w!("Tools"))?;
+            custom.AddControlItem(702,20,w!("Options"))?;
+        }else if with_filters{dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC{pszName:w!("文本文件"),pszSpec:w!("*.txt")},Common::COMDLG_FILTERSPEC{pszName:w!("所有文件"),pszSpec:w!("*.*")}])?;}}
     let shown=unsafe{dialog.Show(None)};unsafe{dialog.Unadvise(cookie)}?;
     if let Err(error)=shown{ensure!(error.code().0 as u32==0x800704c7,"native dialog failed: {error}");return Ok((Vec::new(),0,true));}
+    if excel_multi.is_some(){
+        let custom:IFileDialogCustomize=dialog.cast()?;
+        ensure!(unsafe{custom.GetSelectedControlItem(701)}?==10,"a non-default Excel command was submitted");
+    }
     let items=unsafe{dialog.GetResults()}?;let mut paths=Vec::new();for index in 0..unsafe{items.GetCount()}?{
         let item=unsafe{items.GetItemAt(index)}?;let raw=unsafe{item.GetDisplayName(SIGDN_FILESYSPATH)}?;let path=unsafe{raw.to_string()};unsafe{CoTaskMemFree(Some(raw.0.cast()))};paths.push(PathBuf::from(path?));
     }Ok((paths,if with_filters{unsafe{dialog.GetFileTypeIndex()}?}else{0},false))
+}
+
+#[test]
+#[ignore="Owned offscreen Windows Open dialog with Excel masks, Tools and split Open"]
+fn native_excel_style_open_preserves_dropdown_and_workbook_results()->Result<()>{
+    unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.ok()?;
+    struct Apartment;
+    impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}
+    let _apartment=Apartment;
+    let root=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("output")?)
+        .join(format!("excel-open-{}",std::process::id()));
+    ensure!(root.is_absolute(),"dedicated output required");
+    let directory=root.join("测试 工作簿");
+    fs::create_dir_all(&directory)?;
+    let paths=[directory.join("一 月.xlsx"),directory.join("二月.xlsx")];
+    for path in &paths{fs::write(path,b"test path only, no workbook content")?;}
+    let automation=dialog_automation()?;
+    for (multi,cancel) in [(false,false),(true,false),(true,true)] {
+        let (tx,rx)=mpsc::channel();let (done,reply)=mpsc::channel();
+        let folder=root.clone();
+        let thread=thread::spawn(move||{
+            let _=done.send(original_with_format(folder,tx,SelectionKind::Files,None,true,Some(multi)));
+        });
+        let window=HWND(rx.recv_timeout(Duration::from_secs(10)).context("Excel-style source not ready")? as *mut _);
+        struct Cancel(HWND);
+        impl Drop for Cancel{fn drop(&mut self){if unsafe{IsWindow(Some(self.0))}.as_bool(){
+            let _=unsafe{PostMessageW(Some(self.0),WM_COMMAND,WPARAM(2),LPARAM(0))};
+        }}}
+        let _cancel=Cancel(window);
+        let until=Instant::now()+Duration::from_secs(5);
+        let part=loop {
+            let part=parts(window);
+            if excel::supported_controls(window,&part,SelectionKind::Files)
+                && multiple(&automation,window)==Some(multi){break part;}
+            ensure!(Instant::now()<until,"missing controls or selection mode: {:?} {:?}",unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text),multiple(&automation,window));
+            thread::sleep(Duration::from_millis(40));
+        };
+        ensure!(!excel::is_open_dialog(window,&part,SelectionKind::Files),"test host misidentified as Excel");
+        let ordinary = settled_capabilities(window,&part,SelectionKind::Files,&automation);
+        ensure!(ordinary.is_err(),"non-Excel split dialog should stay native: {ordinary:?}");
+        let accepted=capabilities::inspect(window,&part,SelectionKind::Files,Some(&automation),true);
+        ensure!(accepted==Ok(false),"Excel-style split dialog rejected: {accepted:?}");
+        let (formats,index)=types(part.types,true).context("Excel filters unavailable")?;
+        ensure!(formats.len()==3 && index==0 && formats[1].pattern=="*.xlsx","wrong Excel filter order: {formats:?}");
+        let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text).context("Open label")?;
+        let mut session=Session{excel:true,source:guard::Identity::capture(window).context("identity")?,
+            name:part.name,types:part.types,kind:SelectionKind::Files,multiple:multi,accept,
+            token:17,picker:None,guard:None,early:None,worker:None,fallback:false};
+        let chosen=if multi{paths.to_vec()}else{vec![paths[0].clone()]};
+        if cancel {session.finish(Outcome::Cancelled)?;}else{
+            if !multi {ensure!(session.finish(Outcome::Selected{paths:paths.to_vec(),filter:1}).is_err());}
+            session.finish(Outcome::Selected{paths:chosen.clone(),filter:1})?;
+        }
+        let result=reply.recv_timeout(Duration::from_secs(8)).context("Open did not return")??;
+        thread.join().map_err(|_|anyhow::anyhow!("Excel fixture failed"))?;
+        if cancel {ensure!(result.2 && result.0.is_empty());}
+        else {ensure!(result.0==chosen && result.1==2 && !result.2,"unexpected workbook selection: {result:?}");}
+    }
+    Ok(())
 }
 // A common dialog creates its shell view before all of its automation
 // elements. Use the same bounded initialization grace as the live bridge.
@@ -56,7 +135,7 @@ fn settled_capabilities(window: HWND, part: &Parts, kind: SelectionKind, automat
 {
     let start = Instant::now();
     loop {
-        match capabilities::inspect(window, part, kind, Some(automation)) {
+        match capabilities::inspect(window, part, kind, Some(automation), false) {
             Err(reason) if inspection_retry(reason, start, Instant::now()) => thread::sleep(Duration::from_millis(40)),
             result => return result,
         }
@@ -85,7 +164,7 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
         }
         ensure!(mode==Some(true),"native multi-selection mode was not recognized: {mode:?}");
         let location=text(part.address).and_then(|value|initial_location(&value));ensure!(location.as_ref().and_then(|location|location.as_path()).is_some_and(|path|crate::explorer_forwarder::same_path(path,&first)),"native initial folder mismatch: {location:?}");
-        let (filters,index)=types(part.types);
+        let (filters,index)=types(part.types,false).context("native file type list")?;
         if with_filters {
             ensure!(filters.len()==2&&index==0&&filters[0].pattern=="*.txt","native file filters mismatch");
         } else {
@@ -95,7 +174,7 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
         ensure!(dialog_kind(window,&part,Some(&automation))==Some(SelectionKind::Files),"file upload was not recognized as files: {accept}");
         let capabilities = settled_capabilities(window, &part, SelectionKind::Files, &automation);
         ensure!(capabilities==Ok(false),"ordinary native file dialog was rejected: {capabilities:?}");
-        let mut session=Session{source:guard::Identity::capture(window).context("source identity")?,name:part.name,types:part.types,kind:SelectionKind::Files,multiple:true,accept,token:1,picker:None,guard:None,early:None,worker:None,fallback:false};
+        let mut session=Session{excel:false,source:guard::Identity::capture(window).context("source identity")?,name:part.name,types:part.types,kind:SelectionKind::Files,multiple:true,accept,token:1,picker:None,guard:None,early:None,worker:None,fallback:false};
         if !cancelled{if let Some(executable)=std::env::var_os("ZSDESK_GUARD_TEST_EXE"){
             let picker=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,w!("STATIC"),None,WS_POPUP,-30000,-30000,50,50,None,None,None,None)}?;
             struct Picker(HWND);impl Drop for Picker{fn drop(&mut self){let _=unsafe{DestroyWindow(self.0)};}}let _picker=Picker(picker);
@@ -135,7 +214,7 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
         let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text).context("folder accept label")?;
         let capabilities = settled_capabilities(window, &part, SelectionKind::Folders, &automation);
         ensure!(capabilities==Ok(false),"ordinary native folder dialog was rejected: {capabilities:?}");
-        let mut session=Session{source:guard::Identity::capture(window).context("folder source identity")?,name:part.name,types:HWND::default(),kind:SelectionKind::Folders,multiple:false,accept,token:2,picker:None,guard:None,early:None,worker:None,fallback:false};
+        let mut session=Session{excel:false,source:guard::Identity::capture(window).context("folder source identity")?,name:part.name,types:HWND::default(),kind:SelectionKind::Folders,multiple:false,accept,token:2,picker:None,guard:None,early:None,worker:None,fallback:false};
         if cancelled{session.finish(Outcome::Cancelled)?;}else{
             ensure!(session.finish(Outcome::Selected{paths:vec![expected[0].clone()],filter:0}).is_err(),"folder caller accepted a file");
             ensure!(unsafe{IsWindow(Some(window))}.as_bool(),"rejected result closed native folder dialog");

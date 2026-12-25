@@ -148,20 +148,48 @@ fn check_same_folder_tabs_and_preview(slot:&Slot)->Result<Value> {
     let first_index=slot.borrow().as_ref().unwrap().session.active_tab;
     let location=slot.borrow().as_ref().unwrap().current_location().clone();
     let first=configure_layout(slot,false)?;
-    unsafe {slot.borrow_mut().as_mut().unwrap().new_tab(location);}
+    // This test needs two independent views of the same directory. Ordinary
+    // new_tab now reuses the first one when the user's default is enabled.
+    unsafe {slot.borrow_mut().as_mut().unwrap().fresh_tab(location);}
     wait_navigation(slot)?;
     let second_index=slot.borrow().as_ref().unwrap().session.active_tab;
+    ensure!(second_index!=first_index,"fixture did not create a second tab");
     let second=configure_layout(slot,true)?;
     ensure!(!same_layout(&first,&second),"two layouts must differ");
     unsafe {slot.borrow_mut().as_mut().unwrap().select_tab(first_index);}
     wait_navigation(slot)?;pump(160);
-    ensure!(same_layout(&snapshot(slot)?,&first),"first same-directory tab layout was not restored");
+    let restored=snapshot(slot)?;
+    ensure!(same_layout(&restored,&first),"first same-directory tab layout was not restored: {restored:?}, expected {first:?}");
     slot.borrow_mut().as_mut().unwrap().set_panes(true,false);
     wait_navigation(slot)?;pump(160);
-    ensure!(same_layout(&snapshot(slot)?,&first),"preview opening changed column/sort/group state");
+    let opened=snapshot(slot)?;
+    ensure!(same_layout(&opened,&first),"preview opening changed column/sort/group state: {opened:?}, expected {first:?}");
     slot.borrow_mut().as_mut().unwrap().set_panes(false,false);
     wait_navigation(slot)?;pump(160);
     ensure!(same_layout(&snapshot(slot)?,&first),"preview closing changed column/sort/group state");
+    {
+        let mut guard=slot.borrow_mut();
+        let state=guard.as_mut().unwrap();
+        state.set_panes(false,true);
+        let panel=state.preview_rect.context("adjustable details pane missing")?;
+        let anchor=panel.x-state.s(4);
+        let y=panel.y+state.s(20);
+        ensure!(state.chrome_hit(anchor,y)==Hit::PreviewSplitter,"details grip has no hit target");
+        let preview_width=state.session.ui.preview_width;
+        state.preview_resize=Some((anchor,panel.width));
+        let point=POINT{x:panel.right()+50,y};
+        state.mouse_move(point,0);
+        state.mouse_up(point);
+        let saved=storage::load(&state.config_path)?;
+        ensure!(saved.ui.details_width==Some(120)&&saved.ui.preview_width==preview_width,"width persisted to wrong pane");
+        ensure!(state.preview_rect.unwrap().width==state.s(120),"drag did not reach narrow limit");
+        state.set_panes(false,false);
+        state.set_panes(false,true);
+        ensure!(state.preview_rect.unwrap().width==state.s(120),"details width reset after reopening");
+        state.set_panes(false,false);
+    }
+    wait_navigation(slot)?;pump(160);
+    ensure!(same_layout(&snapshot(slot)?,&first),"resizing details changed view state");
     unsafe {slot.borrow_mut().as_mut().unwrap().select_tab(second_index);}
     wait_navigation(slot)?;pump(160);
     ensure!(same_layout(&snapshot(slot)?,&second),"second same-directory tab layout was not restored");
@@ -190,9 +218,15 @@ fn full_window_keeps_selection_background_after_navigation() -> Result<()> {
         lpszClassName: pcwstr(&class), ..Default::default() };
     unsafe { RegisterClassW(&wc); }
     let mut session = ExplorerSession::default();
+    // configure_layout below asserts exact, explicitly chosen column widths.
+    session.ui.auto_name_width=false;
     session.tabs = vec![ExplorerTab::new(1, ShellLocation::Path(first)), ExplorerTab::new(2, ShellLocation::Path(second))];
     session.next_id = 3;
-    let slot = Box::new(RefCell::new(Some(WindowState::new(session, output.join("profile/explorer-session.json"), None, true))));
+    // Keep the explicit column widths independent of other window fixtures
+    // that save their own auto-fit preference under the shared output root.
+    let profile = output.join("selection-profile/explorer-session.json");
+    storage::save(&profile,&session)?;
+    let slot = Box::new(RefCell::new(Some(WindowState::new(session, profile, None, true))));
     let right = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) };
     let bottom = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN) };
     let owner = OwnedWindow(unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,

@@ -56,6 +56,8 @@ pub(super) struct SearchControls {
     /// The tab's native EDIT text, including an unsubmitted refinement.
     pub draft: Option<String>,
     pub sort: SearchSort,
+    /// Last sort acknowledged by this tab's native results view.
+    pub shell_sort: Option<(zsdesk_windows::shell::commands::Column,bool)>,
     pub offset: u32,
     pub total: u64,
     pub shown: usize,
@@ -67,7 +69,7 @@ pub(super) struct SearchControls {
 impl Default for SearchControls {
     fn default() -> Self {
         Self { category: SearchCategory::All, scope: None, origin: None, draft: None, sort: SearchSort::NameAsc,
-            offset: 0, total: 0, shown: 0, app_matches:0, busy: false, error: None }
+            shell_sort: None, offset: 0, total: 0, shown: 0, app_matches:0, busy: false, error: None }
     }
 }
 
@@ -327,7 +329,8 @@ impl WindowState {
     unsafe fn search_sort_menu(&mut self) {
         let selected = self.search_controls().sort;
         let choices = [(SearchSort::NameAsc, "name"), (SearchSort::NameDesc, "name-desc"),
-            (SearchSort::ModifiedDesc, "modified"), (SearchSort::SizeDesc, "size")];
+            (SearchSort::ModifiedDesc, "modified"), (SearchSort::ModifiedAsc, "modified-asc"),
+            (SearchSort::SizeDesc, "size"), (SearchSort::SizeAsc, "size-asc")];
         let spec = menus::menu(choices.iter().map(|(sort, id)| menus::entry(sort_label(*sort), id, true, *sort == selected)).collect());
         let choice = super::input::popup(self.hwnd, &spec, Some(self.layout.search_panel.sort));
         if let Some((sort, _)) = choices.iter().find(|(_, id)| Some(*id) == choice.as_deref()) {

@@ -52,6 +52,7 @@ mod wheel_input;
 mod side_tabs;
 mod folder_sizes;
 mod thumbnail_sizes;
+mod side_pane;
 pub(crate) mod space_audit;
 mod view_memory;
 mod shell_registration;
@@ -136,6 +137,7 @@ const TIMER_FOLDER_SIZES:usize=10;
 const WM_FAST_SEARCH:u32=WM_APP+43;
 const WM_DIAGNOSTIC:u32=WM_APP+44;
 pub(super) const WM_INPUT_PREFERENCES_CHANGED:u32=WM_APP+182;
+const WM_STRIP_SYSTEM_MENU:u32=WM_APP+183;
 type Slot = RefCell<Option<WindowState>>;
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum BrowserRole{Fresh,Ordinary,Results,RecycleBin}
@@ -480,7 +482,12 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
         }
         unsafe { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); }
         if msg.message==WM_LBUTTONUP{
-            if let Ok(mut guard)=slot.try_borrow_mut(){if let Some(state)=guard.as_mut(){state.finish_name_width();}}
+            if let Ok(mut guard)=slot.try_borrow_mut(){if let Some(state)=guard.as_mut(){
+                state.finish_name_width();
+                if state.fast_generation!=0 && state.file_view_for_input(msg.hwnd).is_some(){
+                    post(hwnd,WM_FAST_SEARCH,0,0);
+                }
+            }}
         }
         if rename_pause.is_none() && ([WM_ACTION,WM_LAYOUT,WM_SIZE,WM_SHELL_SELECTION_CHANGED,WM_SHELL_NAVIGATED].contains(&msg.message)
             || (msg.message==WM_MOUSEMOVE && slot.try_borrow().ok().is_some_and(|s|s.as_ref().is_some_and(|w|w.preview_resize.is_some())))){
@@ -636,6 +643,7 @@ struct WindowState {
     closed_tabs: Vec<ExplorerTab>,
     recent_tabs: Vec<u64>,
     status: String,
+    navigation_notice: Option<String>,
     launch_selection: Option<std::ffi::OsString>,
     open_inbox: std::collections::VecDeque<crate::instance::OpenRequest>,
     deferred_selection: Option<deferred_selection::Pending>,
@@ -683,7 +691,7 @@ impl WindowState {
             side_tab_resize:None,side_tab_scroll_drag:None,side_tab_first:None,side_tab_wheel:0,
             icons: HashMap::new(), view_status: ViewStatus::default(), view_mode: (0, 0), bookmark_widths: Vec::new(), bookmark_measurements:HashMap::new(), bookmark_job:None, custom_command_widths: Vec::new(),bookmark_order:Vec::new(),
             drop_registration: None, drop_zones: Rc::new(Cell::new(DropZones::default())), last_focus: HWND::default(),
-            pending: None, queued: None, shown_tab: None, closed_tabs: Vec::new(),recent_tabs:Vec::new(), status: String::new(),
+            pending: None, queued: None, shown_tab: None, closed_tabs: Vec::new(),recent_tabs:Vec::new(), status: String::new(),navigation_notice:None,
             launch_selection, open_inbox:Default::default(), deferred_selection:None, rename_follow:None, open_requests: Default::default(), search_scope: None, search_result: None,
             browser_role:BrowserRole::Fresh,bin_contents:BinContents::default(),native_theme_dark:None,fast_search:None,fast_generation:0,fast_submitted:None,fast_found:0,search_progress:None,fast_events:Default::default(),
             fast_reset_pending:false,fast_clearing:None,fast_restore:None,
@@ -854,13 +862,12 @@ impl WindowState {
         if self.columns.active {
             let (left,middle,right)=column_browser::column_rects(self.layout.browser,self.s(8),self.session.ui.preview_width.map(|dip|self.s(dip.clamp(120,32767))),self.s(120));
             self.columns.bounds=left;self.layout.browser=middle;self.preview_rect=Some(right);
-        } else if self.session.ui.show_preview && self.layout.browser.width>self.s(240){
-            let area=self.layout.browser;
-            let width = self.session.ui.preview_width.map(|dip| self.s(dip.clamp(120,32767)))
-                .unwrap_or_else(|| (area.width/3).clamp(self.s(280),self.s(520)))
-                .min(area.width-self.s(160));
-            self.layout.browser.width -= width + self.s(8);
-            self.preview_rect=Some(LayoutRect::new(area.x+area.width-width,area.y,width,area.height));
+        } else if self.session.ui.show_preview || self.adjustable_details() {
+            let details = self.adjustable_details();
+            let preferred = if details { self.session.ui.details_width } else { self.session.ui.preview_width };
+            let (files, panel) = side_pane::split(self.layout.browser, self.interface_dpi(), details, preferred);
+            self.layout.browser = files;
+            self.preview_rect = panel;
         }
         self.layout_dual_pane();
         self.layout_organizer();
@@ -1066,6 +1073,7 @@ impl WindowState {
     }
 
     fn show_message(&mut self, text: String) {
+        self.navigation_notice=None;
         self.status = text;
         self.relayout();self.position_children();
         unsafe { SetTimer(Some(self.hwnd), TIMER_MESSAGE, 6000, None); }
@@ -1417,6 +1425,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         return dwm_result;
     }
     match msg {
+        WM_STRIP_SYSTEM_MENU => {
+            let menu=unsafe{GetSystemMenu(hwnd,false)};
+            if !menu.is_invalid(){
+                let command=unsafe{TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,wp.0 as i32,lp.0 as i32,Some(0),hwnd,None)}.0;
+                if command!=0{post(hwnd,WM_SYSCOMMAND,command as usize,0);}
+            }
+            return LRESULT(0);
+        }
         WM_NCCREATE => {
             let cs = unsafe { &*(lp.0 as *const CREATESTRUCTW) };
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize); }
@@ -1740,7 +1756,10 @@ impl WindowState {
                         self.session.ui.file_colors=saved.ui.file_colors;
                         self.session.ui.hide_file_colors=saved.ui.hide_file_colors;
                         self.session.ui.columns=saved.ui.columns;
-                        if self.preview_resize.is_none(){self.session.ui.preview_width=saved.ui.preview_width;}
+                        if self.preview_resize.is_none(){
+                            self.session.ui.preview_width=saved.ui.preview_width;
+                            self.session.ui.details_width=saved.ui.details_width;
+                        }
                     }
                     context_menu::schedule_prewarm(self.hwnd);
                 }
@@ -1838,6 +1857,7 @@ impl WindowState {
                 if wp.0 == TIMER_MESSAGE {
                     let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_MESSAGE) };
                     self.status.clear();
+                    self.navigation_notice=None;
                     self.relayout();self.position_children();
                     self.invalidate_rect(self.layout.command_row);
                     self.invalidate_rect(self.layout.status);
@@ -1868,6 +1888,7 @@ impl WindowState {
                 self.address_press=None;self.tab_drag = None;self.bookmark_drag=None; self.splitter_drag = None; self.bookmark_resize=None;self.preview_resize=None;self.pane_splitter_drag=None;self.side_tab_resize=None;self.side_tab_scroll_drag=None; self.pressed = None;
                 if unsafe { GetCapture() } == self.hwnd { let _ = unsafe { ReleaseCapture() }; }
                 self.set_hover(Hit::None, None); self.invalidate();
+                return None; // DefWindowProc also cancels native system-menu tracking.
             }
             WM_CAPTURECHANGED => { self.right_tab_press=None;self.address_press=None;self.tab_drag = None;self.bookmark_drag=None; self.splitter_drag = None; self.bookmark_resize=None;self.preview_resize=None;self.pane_splitter_drag=None;self.side_tab_resize=None;self.side_tab_scroll_drag=None; self.pressed = None; self.invalidate(); }
             WM_SETCURSOR => {
@@ -1929,7 +1950,8 @@ impl WindowState {
             pane_input::MESSAGE => self.receive_pane_input(wp.0),
             WM_SHELL_NAVIGATED => if lp.0 != 0 { unsafe { self.navigation_completed(*Box::from_raw(lp.0 as *mut ShellLocation)); } context_menu::schedule_prewarm(self.hwnd); },
             WM_SHELL_FOLDER_INVOKED => if lp.0 != 0 { unsafe { self.open_folder(*Box::from_raw(lp.0 as *mut ShellLocation), FolderSource::Files); } },
-            WM_SHELL_NAVIGATION_FAILED if self.pending.is_some() => unsafe { self.navigation_failed() },
+            WM_SHELL_NAVIGATION_FAILED if self.pending.is_some() && self.browser.as_ref()
+                .is_some_and(|browser| browser.accepts_navigation_failure(lp.0)) => unsafe { self.navigation_failed() },
             WM_SHELL_NAVIGATION_FAILED => {},
             WM_SHELL_SELECTION_CHANGED => { unsafe { acknowledge_selection_changed(lp.0); } self.columns.preview_file=None;self.refresh_color();self.refresh_status();self.picker_selection_changed(); }
             zsdesk_windows::shell::WM_SHELL_PICKER_ACCEPT=>self.picker_accept_view(),
@@ -1967,6 +1989,7 @@ impl WindowState {
                     self.rebuild_navigation_tree();
                 }
                 self.session.ui.right_click_close_tab = saved.ui.right_click_close_tab;
+                self.session.ui.right_click_empty_strip_close_tab = saved.ui.right_click_empty_strip_close_tab;
                 self.session.ui.confirm_close_tab = saved.ui.confirm_close_tab;
                 self.session.ui.confirm_close_window = saved.ui.confirm_close_window;
                 if self.session.ui.navigation_divider!=saved.ui.navigation_divider||self.session.ui.interface_text_percent!=saved.ui.interface_text_percent{

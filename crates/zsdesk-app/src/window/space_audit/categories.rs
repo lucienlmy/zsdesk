@@ -44,9 +44,13 @@ pub(super) enum Category {
     Web,
     Manual,
     Rust,
+    JetBrains,
     Packages,
     Zip,
     Copies,
+    Attachments,
+    CadRecovery,
+    Windows,
     Development,
     Programs,
     System,
@@ -57,10 +61,18 @@ pub(super) enum Category {
 impl Category {
     fn classify(x: &Item) -> Self {
         let k = &x.kind;
+        match x.review.as_ref().map(|r| &r.inspection) {
+            Some(scan::Inspection::Attachments(_)) => return Self::Attachments,
+            Some(scan::Inspection::CadRecovery) => return Self::CadRecovery,
+            Some(scan::Inspection::Windows) => return Self::Windows,
+            _ => {}
+        }
         if let Some(a) = x.review.as_ref().and_then(|r| r.action.as_ref()) {
             if a.directory() {
                 return if k.contains("Rust") {
                     Self::Rust
+                } else if k.contains("JetBrains") {
+                    Self::JetBrains
                 } else {
                     Self::Packages
                 };
@@ -101,6 +113,9 @@ impl Category {
             "Gradle",
             "Android",
             "NuGet",
+            ".NET",
+            "CMake",
+            "JetBrains",
             "Node",
             "npm",
             "pip",
@@ -138,9 +153,13 @@ impl Category {
             Self::Web => "应用网页缓存",
             Self::Manual => "谨慎清理",
             Self::Rust => "旧 Rust 构建缓存",
+            Self::JetBrains => "JetBrains 旧版本缓存",
             Self::Packages => "npm 与 pip 下载缓存",
             Self::Zip => "已完整解压的 ZIP",
             Self::Copies => "重复文件与多版本旧稿",
+            Self::Attachments => "聊天附件",
+            Self::CadRecovery => "CAD 自动保存与备份文件",
+            Self::Windows => "Windows 磁盘清理",
             Self::Development => "开发环境与在用构建",
             Self::Programs => "应用与运行数据",
             Self::System => "系统维护与回收站",
@@ -155,9 +174,13 @@ impl Category {
             Self::Temp => "已过期的临时文件",
             Self::Web => "应用已退出，缓存可重新生成",
             Self::Rust => "整组回收，下次需要重新编译",
+            Self::JetBrains => "再次启动旧版本时需要重新索引",
             Self::Packages => "离线安装可能受影响",
             Self::Zip => "保留已解压的文件",
             Self::Copies => "内容相同，保留原件",
+            Self::Attachments => "按月查看，可定位原文件",
+            Self::CadRecovery => "可能用于恢复图纸或其他文件",
+            Self::Windows => "由系统评估并确认清理",
             Self::Development => "近期写入、包含成品或无法确认归属",
             Self::Programs => "应用占用或未能确认可以重建",
             Self::System => "由系统管理，单独核对",
@@ -175,7 +198,7 @@ impl Category {
 }
 struct Block {
     row: Item,
-    members: Option<Vec<(PathBuf, u64)>>,
+    members: Option<Arc<[(PathBuf, u64)]>>,
 }
 struct Section {
     kind: Category,
@@ -189,7 +212,7 @@ impl Section {
         self.blocks.iter().flat_map(|b| {
             let bucket = b
                 .members
-                .as_ref()
+                .as_deref()
                 .into_iter()
                 .flatten()
                 .map(|(p, n)| (p, *n));
@@ -245,17 +268,19 @@ impl Board {
                 continue;
             }
             let category = Category::classify(&row);
-            let members = row
-                .review
-                .as_ref()
-                .and_then(|r| r.action.as_ref())
-                .and_then(Action::members);
+            let members = row.review.as_ref().and_then(|r| match &r.inspection {
+                scan::Inspection::Attachments(files) => Some(files.clone()),
+                _ => r.action.as_ref().and_then(Action::members).map(Arc::from),
+            });
             // Keep independently selectable applications separate, including multiple profiles
             // of the same application in a single row. Never group by a user-supplied file name.
             let title = match category {
-                Category::Web | Category::Temp | Category::Packages | Category::Manual => {
-                    row.kind.clone()
-                }
+                Category::Web
+                | Category::Temp
+                | Category::Packages
+                | Category::Manual
+                | Category::Attachments
+                | Category::Windows => row.kind.clone(),
                 Category::Copies if row.kind.starts_with(tr("版本组")) => {
                     "内容相同的旧版本".into()
                 }
@@ -274,7 +299,7 @@ impl Board {
                 .fold(0u64, u64::saturating_add);
             let units = blocks
                 .iter()
-                .map(|x| x.members.as_ref().map_or(1, Vec::len))
+                .map(|x| x.members.as_ref().map_or(1, |v| v.len()))
                 .sum();
             let section = Section {
                 kind,
@@ -288,10 +313,20 @@ impl Board {
             }
             self.groups.push(section);
         }
-        self.groups.sort_by_key(|g| {
+        self.groups.sort_by_cached_key(|g| {
+            let attachment = g.kind == Category::Attachments;
+            let mut parts = g.title.split(" · ");
+            let month = attachment.then(|| {
+                (
+                    parts.next().unwrap_or_default().to_owned(),
+                    std::cmp::Reverse(parts.next().unwrap_or_default().to_owned()),
+                )
+            });
             (
                 !g.kind.selectable(),
                 !g.kind.automatic(),
+                !attachment,
+                month,
                 std::cmp::Reverse(g.bytes),
             )
         });
@@ -318,6 +353,9 @@ impl Board {
     }
     pub(super) fn any_held(&self) -> bool {
         self.groups.iter().any(|g| !g.kind.selectable())
+    }
+    pub(super) fn attachments_only(&self) -> bool {
+        !self.groups.is_empty() && self.groups.iter().all(|g| g.kind == Category::Attachments)
     }
     fn stats(&self) -> (usize, u64) {
         self.groups
@@ -417,7 +455,7 @@ impl Board {
         let g = &self.groups[index];
         let mut out = Vec::with_capacity(g.units);
         for block in &g.blocks {
-            if let Some(entries) = &block.members {
+            if let Some(entries) = block.members.as_deref() {
                 for (p, len) in entries {
                     let mut r = block.row.clone();
                     r.path = p.clone();
@@ -508,6 +546,8 @@ impl State {
         let home = b.page == Page::Off;
         let headers = if home {
             ["本地磁盘", "已使用", "可用空间", "总容量", ""]
+        } else if inspect && self.mode == Mode::Smart && b.attachments_only() {
+            ["应用 · 月份 · 类型", "查看方式", "文件数", "占用空间", ""]
         } else if inspect {
             ["保护类别", "保护原因", "项目数", "占用空间", ""]
         } else {
@@ -566,7 +606,12 @@ impl State {
                 if inspect {
                     list::cell(table, slot, 1, reason);
                     list::cell(table, slot, 2, &format!("{} 项", g.units));
-                    list::cell(table, slot, 3, &size(g.bytes));
+                    let bytes = if g.kind == Category::Windows && g.bytes == 0 {
+                        "由系统评估".into()
+                    } else {
+                        size(g.bytes)
+                    };
+                    list::cell(table, slot, 3, &bytes);
                 } else {
                     list::cell(
                         table,
@@ -610,8 +655,9 @@ impl State {
         match b.page {
             Page::Select | Page::Inspect => {
                 let primary = b.page == Page::Select;
+                let monthly = self.mode == Mode::Smart && b.attachments_only();
                 let indices = b.group_indices();
-                let (count, _total) = indices
+                let (count, total) = indices
                     .iter()
                     .map(|&i| &b.groups[i])
                     .fold((0usize, 0u64), |(n, size), g| {
@@ -626,7 +672,7 @@ impl State {
                     .sum();
                 set(
                     self.back,
-                    if primary {
+                    if primary || monthly {
                         "返回选盘"
                     } else {
                         "返回清理"
@@ -685,7 +731,9 @@ impl State {
                         let _ = InvalidateRect(Some(button), None, false);
                     }
                 }
-                let heading = if !primary {
+                let heading = if monthly {
+                    format!("聊天附件 · {count} 个文件 · {}", size(total))
+                } else if !primary {
                     format!("{title} · 强制保护 ({count})")
                 } else if count == 0 {
                     format!("{title} · 暂无可清理项")
@@ -693,7 +741,9 @@ impl State {
                     format!("{title} · 空间清理")
                 };
                 set(self.summary, &heading);
-                let hint = if !primary {
+                let hint = if monthly {
+                    "按月份和类型选择一行查看明细。仅统计占用，不会回收附件。".into()
+                } else if !primary {
                     "本轮不会处理这些项目。点开类别可查看具体原因和位置。".into()
                 } else if count == 0 {
                     if held > 0 {
@@ -723,7 +773,9 @@ impl State {
                 set(self.notice, &self.result_message);
                 set(
                     self.status,
-                    &if !primary {
+                    &if monthly {
+                        "优先使用文件夹中的年月，缺少年月时按本地修改时间归类。".into()
+                    } else if !primary {
                         "保留项不会加入清理。".into()
                     } else if count == 0 {
                         "没有可勾选的项目".into()
@@ -753,7 +805,10 @@ impl State {
                     for (slot, &i) in indices.iter().enumerate() {
                         let g = &b.groups[i];
                         let k = g.partial(&b.chosen);
-                        let unit = if matches!(g.kind, Category::Rust | Category::Packages) {
+                        let unit = if matches!(
+                            g.kind,
+                            Category::Rust | Category::Packages | Category::JetBrains
+                        ) {
                             " 组"
                         } else {
                             ""
@@ -881,6 +936,10 @@ impl State {
             self.subhead,
             if issues {
                 "以下项目未完成回收，请核对原因后重新扫描。"
+            } else if self.rows.first().is_some_and(Item::is_attachment) {
+                "仅统计本月附件。选择文件可打开所在位置，附件不会加入清理。"
+            } else if self.rows.first().is_some_and(Item::windows_cleanup) {
+                "选择项目后打开 Windows 磁盘清理，由系统评估并确认。"
             } else if self.reviewing {
                 "强制保护    选择项目查看保留原因和位置。"
             } else {
@@ -924,6 +983,10 @@ impl State {
                 self.show_groups();
             }
             Page::Inspect => {
+                if self.mode == Mode::Smart && self.board.attachments_only() {
+                    self.home(None);
+                    return;
+                }
                 self.board.cursor = 0;
                 self.board.page = Page::Select;
                 self.show_groups();
@@ -953,6 +1016,7 @@ impl State {
     }
     pub(super) fn detail_actions(&self) {
         let selected = self.selection();
+        self.location_caption(selected);
         visible(
             self.location,
             selected.is_some_and(|row| row.advice != "不自动清空"),

@@ -136,7 +136,7 @@ unsafe extern "system" fn early_message(window:HWND,message:u32,wp:WPARAM,lp:LPA
     }
     windows::Win32::Foundation::LRESULT(0)
 }
-fn save_action(label:&str)->bool{
+pub(super) fn save_action(label:&str)->bool{
     ["保存","另存","导出","发布","save","export","publish"].iter().any(|prefix|label.starts_with(prefix))
 }
 #[test]
@@ -326,7 +326,7 @@ fn run()->Result<()>{
                 let mut selection_mode=None;wait_until(||{selection_mode=multiple(&automation,window);selection_mode.is_some()},"masked multi-selection")?;
                 let multiple=selection_mode.unwrap();
                 let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text).context("accept")?;
-                let mut session=Session{source:identity,name:part.name,types:if kind.folders(){HWND::default()}else{part.types},kind,multiple,accept,token,picker:None,guard:None,early:Some(claim),worker:None,fallback:false};
+                let mut session=Session{excel:false,source:identity,name:part.name,types:if kind.folders(){HWND::default()}else{part.types},kind,multiple,accept,token,picker:None,guard:None,early:Some(claim),worker:None,fallback:false};
                 let outcome=if mode=="cancel"{Outcome::Cancelled}else{Outcome::Selected{paths:vec![root.join(if kind.folders(){"selected folder"}else{"选择 中文.txt"})],filter:0}};
                 session.finish(outcome)?;
                 // Completion must not unmask the original dialog even for a

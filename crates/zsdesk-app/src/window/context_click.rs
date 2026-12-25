@@ -16,6 +16,7 @@ struct Click {
     input: InputWatch,
     expires: Instant,
     drag: (i32, i32),
+    select_on_fallback: bool,
 }
 
 fn packed(point: POINT) -> LPARAM {
@@ -29,6 +30,7 @@ impl Click {
             window,
             identity,
             point,
+            select_on_fallback: false,
             generation: generation(owner),
             input: InputWatch::new()?,
             expires: Instant::now() + MAX_WAIT,
@@ -77,7 +79,7 @@ impl RowClick {
             WM_RBUTTONDOWN => {
                 self.0 = None;
                 clear(owner);
-                if message.wParam.0 & !2 != 0 || !legacy || text_input_window(message.hwnd) {
+                if message.wParam.0 != 2 || !legacy || unsafe { GetKeyState(VK_MENU.0 as i32) } < 0 || text_input_window(message.hwnd) {
                     return false;
                 }
                 let Some((window, identity)) = slot.try_borrow().ok().and_then(|slot| {
@@ -90,17 +92,20 @@ impl RowClick {
                 if menu::control_owns_context_menu(window, message.hwnd) {
                     return false;
                 }
-                let Some(click) = Click::capture(owner, window, identity, message.pt) else {
+                // Never select or focus an item on button down. DefView must
+                // receive the press with the original drag source intact.
+                if menu::classify_view_menu_point(window, message.hwnd, packed(message.pt))
+                    != menu::ViewMenuTarget::Selection {
+                    return false;
+                }
+                let Some(mut click) = Click::capture(owner, window, identity, message.pt) else {
                     return false;
                 };
-                if let Ok((_, menu::ViewMenuTarget::Selection)) =
-                    menu::prepare_pointer_menu(window, packed(message.pt))
-                {
-                    if click.valid(owner) {
-                        self.0 = Some(click);
-                    }
-                    return true; // skip blank-space gestures, continue native dispatch
+                if click.valid(owner) {
+                    click.select_on_fallback = true;
+                    self.0 = Some(click);
                 }
+                return true; // skip blank-space gestures, continue native dispatch
             }
             WM_MOUSEMOVE => {
                 if self
@@ -157,7 +162,7 @@ pub(in crate::window) fn poll(owner: HWND) {
 
 pub(in crate::window) fn poll_for(owner: HWND, foreground: HWND) {
     let _ = unsafe { KillTimer(Some(owner), TIMER) };
-    let Some(click) = PENDING.with(|pending| pending.borrow_mut().remove(&(owner.0 as isize)))
+    let Some(mut click) = PENDING.with(|pending| pending.borrow_mut().remove(&(owner.0 as isize)))
     else {
         return;
     };
@@ -167,6 +172,11 @@ pub(in crate::window) fn poll_for(owner: HWND, foreground: HWND) {
     let Ok(view) = menu::attached_menu_view(click.window) else {
         return;
     };
+    if std::mem::take(&mut click.select_on_fallback)
+        && !matches!(menu::prepare_pointer_menu(click.window, packed(click.point)),
+            Ok((_, menu::ViewMenuTarget::Selection))) {
+        return;
+    }
     if !menu::selected_view_item_at(click.window, packed(click.point)) {
         if click.valid(owner) && Instant::now() < click.expires {
             schedule(owner, click);

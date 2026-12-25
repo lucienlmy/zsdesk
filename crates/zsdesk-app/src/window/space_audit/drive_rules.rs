@@ -1,4 +1,47 @@
 use super::*;
+const WX: &[&str] = &[
+    "wechat",
+    "weixin",
+    "wechatappex",
+    "wechatplayer",
+    "wxplayer",
+];
+const WORK: &[&str] = &["wxwork", "wework", "wecom"];
+const QQ: &[&str] = &["qq.", "qqnt", "tim.", "qqprotect", "qqapp", "qqbrowser"];
+const DING: &[&str] = &["dingtalk", "dingding", "dingtalkapp"];
+const LARK: &[&str] = &["feishu", "lark", "bytedancefeishu"];
+const CAD: &[&str] = &[
+    "acad",
+    "adsk",
+    "autodesk",
+    "adapp",
+    "adcore",
+    "accoreconsole",
+];
+const OBS: &[&str] = &[
+    "obs32.",
+    "obs64.",
+    "obs.",
+    "obs-browser",
+    "obs-amf",
+    "obs-ffmpeg",
+];
+const JY: &[&str] = &["jianying", "capcut", "draftmanager", "veeditor"];
+const ADOBE: &[&str] = &[
+    "adobe",
+    "afterfx",
+    "premiere",
+    "dynamiclink",
+    "aerender",
+    "ameencoder",
+    "audition",
+];
+
+pub(super) fn chat_process(n: &str) -> bool {
+    [WX, WORK, QQ, DING, LARK]
+        .iter()
+        .any(|owners| owners.iter().any(|v| n.starts_with(v)))
+}
 // No process arguments, remote enumeration, window titles or profile contents.
 pub(super) fn processes() -> Option<HashSet<String>> {
     use std::ffi::c_void;
@@ -198,7 +241,6 @@ pub(super) fn definitions(scope: &Path, rules: &Rules, example: bool) -> Vec<Rul
         "wpspdf",
         "kso",
     ];
-    let wx: &'static [&'static str] = &["wechat", "weixin", "wechatappex"];
     if example {
         push(
             &mut out,
@@ -239,6 +281,13 @@ pub(super) fn definitions(scope: &Path, rules: &Rules, example: bool) -> Vec<Rul
             ),
             ("CrashDumps", "应用崩溃转储", Filter::Dump, &[], 0),
             (
+                "Temp",
+                "CAD 自动保存与备份文件",
+                Filter::CadRecovery,
+                &[],
+                0,
+            ),
+            (
                 "Microsoft/Windows/Explorer",
                 "图标与缩略图",
                 Filter::Icon,
@@ -257,13 +306,6 @@ pub(super) fn definitions(scope: &Path, rules: &Rules, example: bool) -> Vec<Rul
                 5,
             ),
             ("LXNative/audio-cache", "音频缓存", Filter::View, &[], 5),
-            (
-                "JianyingPro/User Data/Cache",
-                "剪映缓存",
-                Filter::View,
-                &[],
-                3,
-            ),
         ] {
             push(&mut out, scope, &local, rel, label, kind, owners, depth);
         }
@@ -355,22 +397,15 @@ pub(super) fn definitions(scope: &Path, rules: &Rules, example: bool) -> Vec<Rul
                 &["code.", "code - insiders", "vscode"],
                 4,
             ),
-            ("Tencent/xwechat/log", "微信旧日志", Filter::Log, wx, 2),
-            ("Tencent/xwechat/update", "微信升级包", Filter::Setup, wx, 3),
+            ("Tencent/xwechat/log", "微信 4.x 旧日志", Filter::Log, WX, 2),
             (
-                "Tencent/xwechat/crashinfo",
-                "微信崩溃转储",
-                Filter::Dump,
-                wx,
-                2,
+                "Tencent/xwechat/update",
+                "微信 4.x 升级包",
+                Filter::Setup,
+                WX,
+                3,
             ),
-            (
-                "Tencent/QQ/Log",
-                "QQ 旧日志",
-                Filter::Log,
-                &["qq.", "qqnt", "tim."],
-                2,
-            ),
+            ("Tencent/QQ/Log", "QQ 旧日志", Filter::Log, QQ, 2),
             (
                 "Tencent/TIM/Logs",
                 "TIM 旧日志",
@@ -470,9 +505,198 @@ pub(super) fn definitions(scope: &Path, rules: &Rules, example: bool) -> Vec<Rul
             dirs::data_dir().as_deref(),
         ));
     }
+    if let Some(local) = dirs::data_local_dir().filter(|p| inside(scope, p)) {
+        push(
+            &mut out,
+            scope,
+            &local,
+            "JianyingPro/User Data/Cache",
+            "剪映缓存",
+            Filter::View,
+            JY,
+            3,
+        );
+    }
     out
 }
-fn extra_rules(
+// AppData only. Received documents and account storage use a different,
+// read-only scanner. Do not match arbitrary folders named "Cache" or "Log".
+fn app_families(out: &mut Vec<Rule>, scope: &Path, base: &Path, rules: &Rules) {
+    for (rel, owners, log, web, setup) in [
+        (
+            "Tencent/WeChat",
+            WX,
+            "微信 3.x 旧日志",
+            "微信 3.x 网页缓存",
+            "微信 3.x 升级包",
+        ),
+        (
+            "Tencent/xwechat",
+            WX,
+            "微信 4.x 旧日志",
+            "微信 4.x 网页缓存",
+            "微信 4.x 升级包",
+        ),
+        (
+            "Tencent/WXWork",
+            WORK,
+            "企业微信旧日志",
+            "企业微信网页缓存",
+            "企业微信升级包",
+        ),
+        (
+            "WXWork",
+            WORK,
+            "企业微信旧日志",
+            "企业微信网页缓存",
+            "企业微信升级包",
+        ),
+        ("Tencent/QQ", QQ, "QQ 旧日志", "QQ 网页缓存", "QQ 升级包"),
+        ("Tencent/QQNT", QQ, "QQ 旧日志", "QQ 网页缓存", "QQ 升级包"),
+        ("DingTalk", DING, "钉钉旧日志", "钉钉网页缓存", "钉钉升级包"),
+        ("DingDing", DING, "钉钉旧日志", "钉钉网页缓存", "钉钉升级包"),
+        ("Feishu", LARK, "飞书旧日志", "飞书网页缓存", "飞书升级包"),
+        ("Lark", LARK, "飞书旧日志", "飞书网页缓存", "飞书升级包"),
+    ] {
+        let app = base.join(rel);
+        if !eligible_root(scope, &app, rules) {
+            continue;
+        }
+        for dir in ["log", "logs", "User Data/log", "User Data/logs"] {
+            push(out, scope, &app, dir, log, Filter::Log, owners, 2);
+        }
+        for dir in ["update", "updates", "upgrade", "User Data/update"] {
+            push(out, scope, &app, dir, setup, Filter::Setup, owners, 2);
+        }
+        if owners == WX {
+            push(
+                out,
+                scope,
+                &app,
+                "All Users/Update",
+                setup,
+                Filter::Setup,
+                owners,
+                2,
+            );
+            push(
+                out,
+                scope,
+                &app,
+                "All Users/Log",
+                log,
+                Filter::Log,
+                owners,
+                2,
+            );
+        }
+        for dir in [
+            "",
+            "User Data",
+            "User Data/Default",
+            "WebView/Default",
+            "EBWebView/Default",
+        ] {
+            browser(out, scope, &app.join(dir), web, owners);
+        }
+        if owners == LARK {
+            push(
+                out,
+                scope,
+                &app,
+                "sdk_storage/log",
+                log,
+                Filter::Log,
+                owners,
+                2,
+            );
+            push(
+                out,
+                scope,
+                &app,
+                "User Data/sdk_storage/log",
+                log,
+                Filter::Log,
+                owners,
+                2,
+            );
+        }
+    }
+    for cad in children(&base.join("Autodesk"), rules)
+        .into_iter()
+        .filter(|p| name(p).starts_with("autocad "))
+        .take(16)
+    {
+        for folder in ["Log", "Logs"] {
+            push(
+                out,
+                scope,
+                &cad,
+                folder,
+                "AutoCAD 旧日志",
+                Filter::Log,
+                CAD,
+                1,
+            );
+        }
+        for release in children(&cad, rules)
+            .into_iter()
+            .filter(|p| {
+                name(p).strip_prefix('r').is_some_and(|v| {
+                    !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                })
+            })
+            .take(12)
+        {
+            for lang in children(&release, rules).into_iter().take(16) {
+                if !matches!(
+                    name(&lang).as_str(),
+                    "chs"
+                        | "cht"
+                        | "enu"
+                        | "jpn"
+                        | "kor"
+                        | "deu"
+                        | "fra"
+                        | "esp"
+                        | "ita"
+                        | "rus"
+                        | "ptb"
+                        | "plk"
+                        | "csy"
+                        | "hun"
+                ) {
+                    continue;
+                }
+                for folder in ["Log", "Logs", "PlotLog"] {
+                    push(
+                        out,
+                        scope,
+                        &lang,
+                        folder,
+                        "AutoCAD 旧日志",
+                        Filter::Log,
+                        CAD,
+                        1,
+                    );
+                }
+            }
+        }
+    }
+    for dir in ["Adobe/Common/Media Cache Files", "Adobe/Common/Peak Files"] {
+        push(
+            out,
+            scope,
+            base,
+            dir,
+            "Adobe 媒体缓存",
+            Filter::AdobeMedia,
+            ADOBE,
+            3,
+        );
+    }
+}
+pub(super) fn extra_rules(
     scope: &Path,
     rules: &Rules,
     local: Option<&Path>,
@@ -480,6 +704,22 @@ fn extra_rules(
 ) -> Vec<Rule> {
     let mut out = Vec::new();
     if let Some(local) = local.filter(|p| inside(scope, p)) {
+        app_families(&mut out, scope, local, rules);
+        let jy = local.join("JianyingPro/User Data");
+        for dir in ["log", "logs"] {
+            push(&mut out, scope, &jy, dir, "剪映旧日志", Filter::Log, JY, 2);
+        }
+        browser(&mut out, scope, &jy, "剪映网页缓存", JY);
+        push(
+            &mut out,
+            scope,
+            local,
+            "NuGet/v3-cache",
+            "NuGet HTTP 下载缓存",
+            Filter::NugetHttp,
+            &["nuget", "dotnet", "devenv", "msbuild", "rider", "vstest"],
+            1,
+        );
         for (rel, label, kind, owners, depth) in [
             (
                 "NVIDIA Corporation/NVIDIA App/Logs",
@@ -552,6 +792,13 @@ fn extra_rules(
         }
     }
     if let Some(roam) = roam.filter(|p| inside(scope, p)) {
+        app_families(&mut out, scope, roam, rules);
+        for (dir, kind, label) in [
+            ("obs-studio/logs", Filter::ObsLog, "OBS 旧日志"),
+            ("obs-studio/crashes", Filter::ObsCrash, "OBS 崩溃文件"),
+        ] {
+            push(&mut out, scope, roam, dir, label, kind, OBS, 0);
+        }
         for (rel, label, kind, owners, depth) in [
             (
                 "Cursor/logs",
@@ -600,7 +847,6 @@ fn extra_rules(
                 "GitHub Desktop 网页缓存",
                 &["githubdesktop."],
             ),
-            ("DingTalk", "钉钉网页缓存", &["dingtalk.", "dingtalkapp"]),
             (
                 "Microsoft/Teams/EBWebView/Default",
                 "Teams WebView 网页缓存",
@@ -615,6 +861,21 @@ fn extra_rules(
         ] {
             browser(&mut out, scope, &roam.join(dir), title, owners);
         }
+    }
+    if let Some(gradle) = env_path("GRADLE_USER_HOME")
+        .or_else(|| dirs::home_dir().map(|p| p.join(".gradle")))
+        .filter(|p| inside(scope, p))
+    {
+        push(
+            &mut out,
+            scope,
+            &gradle,
+            "daemon",
+            "Gradle 旧日志",
+            Filter::GradleLog,
+            &["gradle", "java.", "javaw.", "studio64.", "idea64."],
+            1,
+        );
     }
     for rule in &mut out {
         rule.extended = true;

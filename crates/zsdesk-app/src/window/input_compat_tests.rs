@@ -41,6 +41,40 @@ impl Fixture{
 }
 
 #[test]
+fn right_drag_rows_and_modifiers_keep_native_capture_and_multiselection()->Result<()>{
+    let fixture=Fixture::new()?;
+    let list=fixture.view;
+    let column=LVCOLUMNW{mask:LVCF_WIDTH,cx:88,..Default::default()};
+    ensure!(unsafe{SendMessageW(list,LVM_INSERTCOLUMNW,Some(WPARAM(1)),Some(LPARAM((&column as *const LVCOLUMNW)as isize)))}.0==1);
+    let mut name=wide("second.txt");
+    let row=LVITEMW{iItem:1,mask:LVIF_TEXT,pszText:PWSTR(name.as_mut_ptr()),..Default::default()};
+    ensure!(unsafe{SendMessageW(list,LVM_INSERTITEMW,None,Some(LPARAM((&row as *const LVITEMW)as isize)))}.0==1);
+    let mask=LVITEMW{state:LVIS_SELECTED,stateMask:LVIS_SELECTED,..Default::default()};
+    unsafe{SendMessageW(list,LVM_SETITEMSTATE,Some(WPARAM(usize::MAX)),Some(LPARAM((&mask as *const LVITEMW)as isize)));}
+    let mut rect=RECT{left:LVIR_BOUNDS as i32,..Default::default()};
+    ensure!(unsafe{SendMessageW(list,LVM_GETITEMRECT,None,Some(LPARAM((&mut rect as *mut RECT)as isize)))}.0!=0);
+    let mut gestures=MouseGestures::default();
+    let mut legacy=super::super::context_menu::click::RowClick::default();
+    for keys in [2,6,10,14]{
+        for x in [12,78,310,384]{
+            let at=POINT{x,y:(rect.top+rect.bottom)/2};
+            let mut down=fixture.event(WM_RBUTTONDOWN,10,keys,at)?;
+            let _=legacy.observe_legacy(fixture.owner,&down,&fixture.slot,true);
+            ensure!(!gestures.process(fixture.owner,&down,&fixture.slot),"row captured at {x}, keys {keys}");
+            down.pt.x+=60;down.message=WM_MOUSEMOVE;
+            legacy.observe_legacy(fixture.owner,&down,&fixture.slot,true);
+            ensure!(!gestures.process(fixture.owner,&down,&fixture.slot));
+            down.message=WM_RBUTTONUP;down.wParam=WPARAM(0);
+            legacy.observe_legacy(fixture.owner,&down,&fixture.slot,true);
+            ensure!(!gestures.process(fixture.owner,&down,&fixture.slot));
+            ensure!(unsafe{GetCapture()}!=fixture.owner && fixture.ticket().is_none());
+            ensure!(unsafe{SendMessageW(list,LVM_GETSELECTEDCOUNT,None,None)}.0==2,"selection changed");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn gesture_click_posts_one_context_ticket_without_native_button_replay()->Result<()>{
     let fixture=Fixture::new()?;let mut gestures=MouseGestures::default();let point=POINT{x:50,y:180};
     let down=fixture.event(WM_RBUTTONDOWN,100,2,point)?;let up=fixture.event(WM_RBUTTONUP,150,0,point)?;

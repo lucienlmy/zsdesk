@@ -187,13 +187,40 @@ impl WindowState{
             unsafe{self.request_navigation(NavigationRequest::new(tab));}
         }else{unsafe{self.navigate_to(target);}}
     }
-    pub(super) fn apply_search_sort(&self){
+    pub(super) fn apply_search_sort(&mut self){
         if let Some(browser)=&self.browser{
             let (column,ascending)=match self.search_controls().sort{
                 SearchSort::NameAsc=>(Column::Name,true),SearchSort::NameDesc=>(Column::Name,false),
                 SearchSort::ModifiedAsc=>(Column::Modified,true),SearchSort::SizeAsc=>(Column::Size,true),SearchSort::ModifiedDesc=>(Column::Modified,false),SearchSort::SizeDesc=>(Column::Size,false),
             };
-            let _=browser.set_sort(column,ascending);
+            if browser.sort()!=Some((column,ascending)){
+                let _=browser.set_sort(column,ascending);
+            }
+            // Read back what this Shell provider actually accepted. Do not
+            // interpret an unsupported sort as a second user command.
+            self.search_controls_mut().shell_sort=browser.sort();
+        }
+    }
+    pub(super) fn sync_search_sort(&mut self){
+        if self.fast_generation==0 || self.pending.is_some() || self.queued.is_some()
+            || self.fast_search.is_none() || !matches!(self.current_location(),ShellLocation::Search{..}) {return;}
+        let Some(order)=self.browser.as_ref().and_then(|b|b.sort()) else{return;};
+        let controls=self.search_controls_mut();
+        if controls.shell_sort==Some(order){return;}
+        controls.shell_sort=Some(order);
+        let sort=match order{
+            (Column::Name,true)=>SearchSort::NameAsc,(Column::Name,false)=>SearchSort::NameDesc,
+            (Column::Modified,true)=>SearchSort::ModifiedAsc,(Column::Modified,false)=>SearchSort::ModifiedDesc,
+            (Column::Size,true)=>SearchSort::SizeAsc,(Column::Size,false)=>SearchSort::SizeDesc,
+            _=>return, // Other columns only have a Shell-local order.
+        };
+        if controls.sort==sort {return;}
+        controls.sort=sort;
+        controls.offset=0;
+        // Re-page the committed query, leaving any unsubmitted edit intact.
+        // start_fast_search retires all batches from the old generation.
+        if let ShellLocation::Search{query,..}=self.current_location().clone(){
+            self.start_fast_search(&query);
         }
     }
     pub(super) fn record_search_progress(&mut self,event:&crate::fast_search::SearchEvent){

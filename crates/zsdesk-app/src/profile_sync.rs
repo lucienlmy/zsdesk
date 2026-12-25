@@ -81,6 +81,9 @@ pub(crate) fn validate_target(target: &ShellLocation) -> Result<()> {
     Ok(())
 }
 pub(crate) fn validate_bookmarks(items: &[Bookmark]) -> Result<()> {
+    validate_bookmark_tree(items, validate_target)
+}
+pub(crate) fn validate_bookmark_tree(items: &[Bookmark], check: fn(&ShellLocation) -> Result<()>) -> Result<()> {
     ensure!(items.len() <= 20000, "{}", tr("收藏条目过多"));
     let all: HashMap<_, _> = items.iter().map(|b| (b.id, b)).collect();
     ensure!(all.len() == items.len(), "{}", tr("收藏编号重复"));
@@ -92,7 +95,7 @@ pub(crate) fn validate_bookmarks(items: &[Bookmark]) -> Result<()> {
             "{}",
             tr("收藏项无效")
         );
-        validate_target(&b.target)?;
+        check(&b.target)?;
         let mut parent = b.parent_id;
         let mut depth = 0;
         while let Some(id) = parent {
@@ -133,6 +136,7 @@ const PREFS: &[&str] = &[
     "pane_ratio",
     "double_click_close_tab",
     "right_click_close_tab",
+    "right_click_empty_strip_close_tab",
     "open_folders_in_new_tab",
     "new_tab_sources",
     "navigation_spacing",
@@ -158,6 +162,8 @@ const PREFS: &[&str] = &[
     "bookmarks_width",
     "show_preview",
     "preview_width",
+    "details_width",
+    "system_details_pane",
     "hide_file_colors",
     "show_details",
     "columns",
@@ -231,6 +237,7 @@ fn merge_settings(local: &ExplorerUi, prefs: &Value) -> Result<ExplorerUi> {
     ensure!(
         (0..=10000).contains(&ui.side_tabs_width)
             && (0..=10000).contains(&ui.preview_width.unwrap_or(0))
+            && (0..=10000).contains(&ui.details_width.unwrap_or(0))
             && (0..=10000).contains(&ui.tree_width)
             && (0..=10000).contains(&ui.bookmarks_width)
             && ui.pinned_folders.iter().all(|p| checked_path(p))
@@ -243,6 +250,11 @@ fn merge_settings(local: &ExplorerUi, prefs: &Value) -> Result<ExplorerUi> {
         tr("同步设置格式错误")
     );
     Ok(ui)
+}
+// Local session imports share the explicit preference allowlist. Keep commands,
+// process paths and integration switches owned by the destination profile.
+pub(crate) fn imported_ui(local: &ExplorerUi, source: &ExplorerUi) -> Result<ExplorerUi> {
+    merge_settings(local, &preferences(source)?)
 }
 fn read_limited(path: &Path) -> Result<Vec<u8>> {
     read_bounded(path, LIMIT)
@@ -378,6 +390,7 @@ struct Pending {
 }
 
 fn queue(profile: &Path, data: Snapshot, before: &str) -> Result<()> {
+    ensure!(!storage::portable::pending(profile), "已有待导入的旧版配置，请先取消或完全退出后重新启动");
     ensure!(
         fingerprint(&snapshot(profile)?.encode()?) == before,
         "{}",

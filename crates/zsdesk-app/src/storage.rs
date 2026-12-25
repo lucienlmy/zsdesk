@@ -7,6 +7,9 @@ use std::{
 use anyhow::{Context, Result};
 use zsdesk_core::model::explorer::{Bookmark,ExplorerSession,SearchPreferences};
 
+#[path = "portable_import.rs"]
+pub(crate) mod portable;
+
 // A process may host several window threads. Serialize their read/merge/write
 // transactions, not only the final rename, and never share a temporary file.
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -87,11 +90,12 @@ pub fn save_file_dialog_takeover(path:&Path,enabled:bool)->Result<()>{
     let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;
     let mut session=if path.try_exists()?{load(path)?}else{default_session()};session.ui.file_dialog_takeover=enabled;save_unlocked(path,&session)
 }
-pub fn save_forwarding(path:&Path,registered:bool,enabled:bool)->Result<()>{
-    let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;
-    let mut session=if path.try_exists()?{load(path)?}else{default_session()};
-    if registered{session.ui.forward_unhandled_windows=enabled;}else{session.ui.forward_while_running=enabled;}
-    save_unlocked(path,&session)
+pub fn toggle_forwarding(path:&Path,registered:bool)->Result<bool>{
+    update_shared_ui(path, |ui| {
+        let flag=if registered { &mut ui.forward_unhandled_windows } else { &mut ui.forward_while_running };
+        *flag=!*flag;
+        *flag
+    })
 }
 pub fn save_language(path:&Path,language:zsdesk_core::i18n::LanguagePreference)->Result<()>{
     let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;
@@ -196,6 +200,7 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.startup_location=saved.ui.startup_location.clone();next.ui.new_tab_location=saved.ui.new_tab_location.clone();next.ui.context_menu=saved.ui.context_menu.clone();next.ui.forward_unhandled_windows=saved.ui.forward_unhandled_windows;next.ui.forward_while_running=saved.ui.forward_while_running;next.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;next.ui.tab_style=saved.ui.tab_style;
         next.ui.navigation_divider=saved.ui.navigation_divider;next.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;next.ui.interface_text_percent=saved.ui.interface_text_percent;
         next.ui.right_click_close_tab=saved.ui.right_click_close_tab;
+        next.ui.right_click_empty_strip_close_tab=saved.ui.right_click_empty_strip_close_tab;
         next.ui.set_tab_sources(saved.ui.tab_sources());
         next.ui.reuse_folder_tabs=saved.ui.reuse_folder_tabs;
         next.ui.limit_folder_tabs=saved.ui.limit_folder_tabs;
@@ -229,6 +234,8 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.saved_view_preset.clone_from(&saved.ui.saved_view_preset);
         next.ui.hide_file_colors=saved.ui.hide_file_colors;
         next.ui.preview_width=saved.ui.preview_width;
+        next.ui.details_width=saved.ui.details_width;
+        next.ui.system_details_pane=saved.ui.system_details_pane;
         next.ui.single_click_blank_up=saved.ui.single_click_blank_up;
         next.ui.double_click_blank_up=saved.ui.double_click_blank_up;}
     if next.ui.search_preferences()==*baseline{if let Some(saved)=&saved{next.ui.apply_search_preferences(&saved.ui.search_preferences());}}
@@ -483,7 +490,8 @@ mod tests {
     fn stale_window_saves_preserve_both_forwarding_choices(){
         let root=std::env::temp_dir().join(format!("zsdesk-forwarding-{}-{}",std::process::id(),SAVE_SERIAL.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&root).unwrap();let path=root.join("explorer-session.json");let original=default_session();save(&path,&original).unwrap();
-        save_forwarding(&path,true,false).unwrap();save_forwarding(&path,false,true).unwrap();
+        if original.ui.forward_unhandled_windows { assert!(!toggle_forwarding(&path,true).unwrap()); }
+        if !original.ui.forward_while_running { assert!(toggle_forwarding(&path,false).unwrap()); }
         save_window_with_search(&path,&original,false,&original.ui.search_preferences()).unwrap();
         let saved=load(&path).unwrap();assert!(!saved.ui.forward_unhandled_windows);assert!(saved.ui.forward_while_running);
         fs::remove_file(path).unwrap();fs::remove_dir(root).unwrap();
@@ -514,7 +522,10 @@ mod tests {
         fs::create_dir(&root).unwrap();let path=root.join("explorer-session.json");let original=default_session();
         assert!(!original.ui.tab_selection_emphasis);save(&path,&original).unwrap();
         let mut legacy=serde_json::to_value(&original).unwrap();legacy["ui"].as_object_mut().unwrap().remove("tab_selection_emphasis");legacy["ui"].as_object_mut().unwrap().remove("tab_style");
+        legacy["ui"].as_object_mut().unwrap().remove("right_click_empty_strip_close_tab");
         fs::write(&path,serde_json::to_vec(&legacy).unwrap()).unwrap();assert!(!load(&path).unwrap().ui.tab_selection_emphasis);
+        assert!(!load(&path).unwrap().ui.right_click_empty_strip_close_tab);
+        assert!(toggle_tab_preference(&path, |ui| &mut ui.right_click_empty_strip_close_tab).unwrap());
         assert!(toggle_tab_preference(&path, |ui| &mut ui.tab_selection_emphasis).unwrap());
         assert!(toggle_tab_preference(&path, |ui| &mut ui.right_click_close_tab).unwrap());
         assert!(toggle_tab_preference(&path, |ui| &mut ui.open_folders_in_new_tab).unwrap());
@@ -526,6 +537,8 @@ mod tests {
         save_window_with_search(&path,&original,false,&original.ui.search_preferences()).unwrap();
         let stored=load(&path).unwrap();assert_eq!(stored.ui.tab_style,style);assert_eq!(stored.ui.navigation_show_libraries,Some(false));
         assert!(saved.ui.right_click_close_tab);
+        assert!(saved.ui.right_click_empty_strip_close_tab);
+        assert!(load(&path).unwrap().ui.close_window_on_last_tab);
         assert!(!toggle_tab_preference(&path, |ui| &mut ui.tab_selection_emphasis).unwrap());
         assert!(load(&path).unwrap().ui.right_click_close_tab);
         assert!(load(&path).unwrap().ui.open_folders_in_new_tab);
@@ -594,6 +607,31 @@ fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
 
 #[cfg(test)]mod profile_location_tests{
     use super::*;
+    #[test]
+    fn explorer_routing_and_file_picker_can_be_changed_independently()->Result<()> {
+        let root=std::env::temp_dir().join(format!("zsdesk-independent-picker-{}",std::process::id()));
+        fs::create_dir(&root)?;
+        let path=root.join("explorer-session.json");
+        let mut stale=default_session();
+        stale.ui.forward_unhandled_windows=false;
+        stale.ui.forward_while_running=false;
+        stale.ui.file_dialog_takeover=true;
+        save(&path,&stale)?;
+        assert!(toggle_forwarding(&path,true)?);
+        save_file_dialog_takeover(&path,false)?;
+        save_window_with_search(&path,&stale,false,&stale.ui.search_preferences())?;
+        let ui=load(&path)?.ui;
+        assert!(ui.forward_unhandled_windows && !ui.forward_while_running && !ui.file_dialog_takeover);
+        assert!(toggle_forwarding(&path,false)?);
+        assert!(!crate::quick_search::dialog_enabled(&path));
+        save_file_dialog_takeover(&path,true)?;
+        let ui=load(&path)?.ui;
+        assert!(ui.forward_unhandled_windows && ui.forward_while_running && ui.file_dialog_takeover);
+        fs::remove_file(path)?;
+        fs::remove_dir(root)?;
+        Ok(())
+    }
+
     #[test]fn selected_profile_round_trips_and_respects_portable_and_reset()->Result<()>{
         let root=std::env::temp_dir().join(format!("zsdesk-profile-location-{}",std::process::id()));
         fs::create_dir(&root)?;

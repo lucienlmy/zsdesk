@@ -12,8 +12,12 @@ use windows::Win32::{
 };
 #[path = "drive_rules.rs"]
 mod catalog;
+#[path = "chat.rs"]
+pub(super) mod chat;
 #[path = "drive_discovery.rs"]
 mod discovery;
+#[path = "jetbrains.rs"]
+pub(super) mod jetbrains;
 #[path = "recoverable.rs"]
 pub(crate) mod recoverable;
 
@@ -89,7 +93,7 @@ impl Disk {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Rule {
-    extended:bool,
+    extended: bool,
     root: PathBuf,
     label: &'static str,
     owners: &'static [&'static str],
@@ -105,6 +109,14 @@ enum Filter {
     VsPackage,
     Setup,
     Dump,
+    AdobeMedia,
+    ObsLog,
+    ObsCrash,
+    CadRecovery,
+    GradleLog,
+    NugetHttp,
+    DotNet,
+    CMake,
     View,
     Icon,
     Packages,
@@ -115,7 +127,17 @@ impl Filter {
         self.auto()
             || matches!(
                 self,
-                Self::Setup | Self::Shaders | Self::VsPackage | Self::Dump
+                Self::Setup
+                    | Self::Shaders
+                    | Self::VsPackage
+                    | Self::Dump
+                    | Self::AdobeMedia
+                    | Self::ObsLog
+                    | Self::ObsCrash
+                    | Self::GradleLog
+                    | Self::NugetHttp
+                    | Self::DotNet
+                    | Self::CMake
             )
     }
     fn auto(self) -> bool {
@@ -172,6 +194,11 @@ impl Plan {
             Filter::Setup=>"旧安装包将被回收，请确认无需离线重装或回退到旧版本。",
             Filter::Log=>"仅回收旧日志，排查历史安装问题时可能需要这些记录。",
             Filter::Dump=>"旧崩溃转储用于排查故障。请确认不再需要调试或提交给开发者。",
+            Filter::ObsLog | Filter::ObsCrash | Filter::GradleLog => "请确认无需保留这些故障排查记录。",
+            Filter::AdobeMedia => "Adobe 将重新生成音频缓存，首次打开项目可能变慢。",
+            Filter::NugetHttp => "下次还原 NuGet 包可能需要重新联网下载。",
+            Filter::DotNet => "下次构建可能需要重新生成 .NET 中间缓存。",
+            Filter::CMake => "请确认不再需要旧的 CMake 配置诊断日志。",
             _=>"旧网页缓存会在下次访问时重新下载。",
         })
     }
@@ -195,13 +222,15 @@ pub(super) fn blocked(p: &Path, rules: &Rules) -> bool {
                     | "icloud drive"
                     | "google drive"
                     | "wps cloud files"
-                    | "weixin files"
-                    | "tencent files"
                     | "恢复"
                     | "recovery"
                     | "自动备份"
                     | "草稿"
                     | "drafts"
+                    | "draft"
+                    | "com.lveditor.draft"
+                    | "localhistory"
+                    | "local history"
                     | "autosave"
                     | "archive"
                     | "appdata_backup"
@@ -298,12 +327,29 @@ fn shader(dir: &Path, p: &Path) -> bool {
 }
 fn within_rule(rule: &Rule, p: &Path) -> bool {
     match rule.kind {
+        Filter::DotNet => {
+            name(&rule.root) == "obj"
+                && file(&rule.root, "project.assets.json")
+                && file(&rule.root, "project.nuget.cache")
+        }
+        Filter::CMake => {
+            name(&rule.root) == "cmakefiles"
+                && rule
+                    .root
+                    .parent()
+                    .is_some_and(|d| file(d, "CMakeCache.txt"))
+                && (file(&rule.root, "cmake.check_cache")
+                    || file(&rule.root, "TargetDirectories.txt"))
+        }
         Filter::VsPackage => vs_payload(&rule.root, p),
         Filter::Shaders => shader(&rule.root, p),
         _ => true,
     }
 }
 fn payload_header(p: &Path, file: &fs::File, kind: Filter) -> bool {
+    if kind == Filter::ObsCrash && name(p).ends_with(".dmp") {
+        return payload_header(p, file, Filter::Dump);
+    }
     if !matches!(kind, Filter::VsPackage | Filter::Setup | Filter::Dump) {
         return true;
     }
@@ -351,6 +397,7 @@ fn accepted(kind: Filter, p: &Path, m: &fs::Metadata, rules: &Rules) -> bool {
         Filter::Log => days >= recent && rotated_log(&n) && !n.contains("crash"),
         Filter::Temporary => {
             days >= 7
+                && !catalog::chat_process(&n)
                 && (n.ends_with(".tmp") || n.ends_with(".temp"))
                 && n.matches('.').count() == 1
                 && ![
@@ -376,13 +423,66 @@ fn accepted(kind: Filter, p: &Path, m: &fs::Metadata, rules: &Rules) -> bool {
         Filter::Setup => days >= 30 && files::installer(p, m),
         Filter::VsPackage => days >= 1,
         Filter::Shaders => days >= 7,
-        Filter::Dump => days >= recent.max(30) && n.ends_with(".dmp"),
+        Filter::Dump => days >= recent.max(30) && n.ends_with(".dmp") && !catalog::chat_process(&n),
+        Filter::AdobeMedia => {
+            days >= recent.max(30) && (n.ends_with(".pek") || n.ends_with(".cfa"))
+        }
+        Filter::ObsLog => days >= recent && obs_timestamp(&n),
+        Filter::ObsCrash => {
+            days >= recent.max(30)
+                && (n.strip_prefix("crash ").is_some_and(obs_timestamp) || n.ends_with(".dmp"))
+        }
+        Filter::CadRecovery => files::recovery_file(p),
+        Filter::GradleLog => {
+            days >= recent
+                && n.strip_prefix("daemon-")
+                    .and_then(|v| v.strip_suffix(".out.log"))
+                    .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        }
+        Filter::NugetHttp => {
+            days >= recent.max(30)
+                && n.ends_with(".dat")
+                && ["nupkg_", "list_", "registration_", "service_index", "vuln_"]
+                    .iter()
+                    .any(|prefix| n.starts_with(prefix))
+        }
+        Filter::DotNet => {
+            days >= recent.max(30)
+                && [".csproj.", ".fsproj.", ".vbproj."]
+                    .iter()
+                    .any(|s| n.contains(s))
+                && [
+                    ".corecompileinputs.cache",
+                    ".assemblyinfoinputs.cache",
+                    ".assemblyreference.cache",
+                ]
+                .iter()
+                .any(|s| n.ends_with(s))
+        }
+        Filter::CMake => {
+            days >= recent.max(30)
+                && matches!(
+                    n.as_str(),
+                    "cmakeerror.log" | "cmakeoutput.log" | "cmakeconfigurelog.yaml"
+                )
+        }
         Filter::Icon => {
             n.ends_with(".db") && (n.starts_with("thumbcache_") || n.starts_with("iconcache_"))
         }
         Filter::Spool => n.ends_with(".tmp") && days >= 30,
         Filter::View | Filter::Packages => true,
     }
+}
+fn obs_timestamp(n: &str) -> bool {
+    let Some(stem) = n.strip_suffix(".txt") else {
+        return false;
+    };
+    stem.len() == 19
+        && stem.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 | 13 | 16 => b == b'-',
+            10 => b == b' ',
+            _ => b.is_ascii_digit(),
+        })
 }
 fn rotated_log(n: &str) -> bool {
     let name = n.strip_suffix(".gz").unwrap_or(n);
@@ -449,7 +549,7 @@ fn inventory(
     let mut count = 0;
     let mut sample = None;
     let mut largest = 0;
-    let active = busy(rule, live);
+    let active = rule.kind.actionable() && busy(rule, live);
     while let Some((dir, depth)) = todo.pop() {
         if stop.load(Ordering::Relaxed) {
             return None;
@@ -490,11 +590,28 @@ fn inventory(
                 continue;
             };
             let p = entry.path();
-            if !regular(&m) || rules.blocked(&p) || blocked(&p, rules) {
+            let icon = rule.kind == Filter::Icon && m.is_file();
+            if !regular(&m)
+                || (if icon {
+                    rules.excluded(&p)
+                } else {
+                    rules.blocked(&p)
+                })
+                || blocked(&p, rules)
+            {
                 all_valid = false;
                 continue;
             }
             if m.is_dir() {
+                if rule.kind == Filter::View
+                    && rule.label == "剪映缓存"
+                    && rules.extended_apps
+                    && rules.user_caches
+                    && depth == 0
+                    && name(&p) == "cache_data"
+                {
+                    continue;
+                }
                 if depth < rule.depth && todo.len() < 4096 {
                     todo.push((p, depth + 1));
                 } else if rule.kind == Filter::Web {
@@ -511,9 +628,20 @@ fn inventory(
                 }
                 continue;
             }
-            if rule.kind.actionable()
-                && (!valid_parent(scope, rule, &p, rules) || review::pinned_file(&p))
-            {
+            // Explorer often keeps the thumbnail database open. Count directory
+            // metadata only, without acquiring a file handle or a recycle plan.
+            if !rule.kind.actionable() {
+                if m.len() > largest {
+                    largest = m.len();
+                    sample = Some(p);
+                }
+                let age = m.modified().ok()?.elapsed().ok()?.as_secs() / 86400;
+                latest = if count == 0 { age } else { latest.min(age) };
+                count += 1;
+                bytes = bytes.checked_add(m.len())?;
+                continue;
+            }
+            if !valid_parent(scope, rule, &p, rules) {
                 all_valid = false;
                 continue;
             }
@@ -539,7 +667,7 @@ fn inventory(
             latest = if count == 0 { age } else { latest.min(age) };
             count += 1;
             bytes = bytes.checked_add(stamp.len)?;
-            if rule.kind.actionable() && !active {
+            if !active {
                 if rows.len() >= 12_000 {
                     stats.limited = true;
                     return None;
@@ -587,6 +715,11 @@ fn inventory(
             Filter::VsPackage => "请确认安装、更新和修复已结束",
             Filter::Log => "仅回收过期的应用日志",
             Filter::Dump => "确认无需排查崩溃后再选",
+            Filter::ObsLog | Filter::ObsCrash | Filter::GradleLog => "请确认无需排查故障",
+            Filter::AdobeMedia => "重新打开项目时需生成缓存",
+            Filter::NugetHttp => "还原依赖时可能需联网",
+            Filter::DotNet => "下次构建需重新生成",
+            Filter::CMake => "请确认无需旧配置日志",
             _ => "仅旧网页缓存，保留近期文件",
         }
     } else {
@@ -595,6 +728,7 @@ fn inventory(
             Filter::Setup => "安装包，请核对",
             Filter::Dump => "诊断文件，保留",
             Filter::Icon => "由 Windows 管理",
+            Filter::CadRecovery => "可能用于恢复，仅提示",
             Filter::Packages => "按原工具管理",
             _ => "仅查看，手动核对",
         }
@@ -616,7 +750,11 @@ fn inventory(
         None
     };
     Some(Item {
-        path: root.clone(),
+        path: if rule.kind == Filter::CadRecovery {
+            sample.clone()
+        } else {
+            root.clone()
+        },
         sample,
         bytes,
         count,
@@ -630,6 +768,13 @@ fn inventory(
             ),
             other: None,
             action,
+            inspection: if rule.kind == Filter::Icon && disk.system {
+                Inspection::Windows
+            } else if rule.kind == Filter::CadRecovery {
+                Inspection::CadRecovery
+            } else {
+                Inspection::Ordinary
+            },
         }),
     })
 }
@@ -647,8 +792,15 @@ pub(super) fn apply_plan(
     let mut last = None;
     let spec = &plan.rule;
     let mut live = None;
-    if spec.extended && !(super::extended_apps(profile)&&Rules::read(profile).is_ok_and(|r|r.user_caches)){
-        return (0,plan.files.len(),Some("扩展应用规则已关闭，请重新扫描".into()),0);
+    if spec.extended
+        && !(super::extended_apps(profile) && Rules::read(profile).is_ok_and(|r| r.user_caches))
+    {
+        return (
+            0,
+            plan.files.len(),
+            Some("扩展应用规则已关闭，请重新扫描".into()),
+            0,
+        );
     }
     // Installation payloads are offered only for a verified temp container.
     // Re-check its signature and inactivity once before the first file.
@@ -731,6 +883,53 @@ fn volume_tag(root: &Path) -> Option<Disk> {
     };
     disk(Path::new(&format!("{}:\\", char::from(letter))))
 }
+// The separate "System and apps" page is an inventory only. Reuse the
+// drive filters without exposing its recycle plans to that page.
+pub(super) fn application_overview(
+    rules: &Rules,
+    stop: &AtomicBool,
+    stats: &mut Stats,
+    budget: &mut usize,
+    emit: &mut impl FnMut(Event) -> bool,
+) -> bool {
+    let windows = env_path("SystemRoot");
+    let local = dirs::data_local_dir();
+    let roam = dirs::data_dir();
+    let mut seen = HashSet::new();
+    for base in [windows.as_ref(), local.as_ref(), roam.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(d) = volume_tag(base) else {
+            continue;
+        };
+        if !seen.insert(d.root.clone()) || held(&d.root) || rules.blocked(&d.root) {
+            continue;
+        }
+        if !discovery::system_files(&d, windows.clone(), rules, stop, stats, emit) {
+            return false;
+        }
+        if !(rules.extended_apps && rules.user_caches) {
+            continue;
+        }
+        for rule in catalog::extra_rules(&d.root, rules, local.as_deref(), roam.as_deref()) {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if let Some(mut row) = inventory(&rule, &d.root, &d, rules, None, stop, stats, budget) {
+                row.review = None;
+                row.advice = "仅统计，选盘后核对";
+                if !emit(Event::Hit(row)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
 pub(super) fn run(
     root: &Path,
     rules: &Rules,
@@ -809,7 +1008,7 @@ fn execute(
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        if !paths.insert(key(&rule.root)) {
+        if !paths.insert((key(&rule.root), rule.kind == Filter::CadRecovery)) {
             continue;
         }
         if i % 4 == 0 && !publish(Event::Progress(i + 1)) {
@@ -832,6 +1031,9 @@ fn execute(
     }
     if !example {
         if !discovery::system(drive, rules, stop, &mut stats, &mut publish) {
+            return Ok(());
+        }
+        if rules.user_caches && !chat::scan(scope, rules, stop, &mut stats, &mut publish) {
             return Ok(());
         }
     }
@@ -894,6 +1096,7 @@ fn execute(
                 detail: "满 30 天的安装包，回收后可能需要重新下载。".into(),
                 other: None,
                 action: Some(action),
+                ..Default::default()
             });
         }
         if !publish(Event::Hit(row)) {
@@ -959,7 +1162,7 @@ fn installer_action(
         return None;
     }
     let rule = Rule {
-        extended:false,
+        extended: false,
         root: dir.to_owned(),
         label: "旧安装包",
         owners: catalog::INSTALLERS,

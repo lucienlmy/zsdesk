@@ -7,6 +7,7 @@ use windows::{core::{Interface,PCWSTR},Win32::{Foundation::{HWND,LPARAM,WPARAM},
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 mod visibility_guard;
 mod wechat;
+pub(crate) use wechat::message_folder as wechat_message_folder;
 mod supervisor;
 pub(crate) mod receiver_close;
 use receiver_close::{CloseReceipt,Disposition};
@@ -163,7 +164,7 @@ pub(crate) fn enabled(profile:&Path)->bool{
 struct Apartment;
 impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}
 #[derive(Clone)]
-struct Snapshot{window:HWND,pid:u32,folder:PathBuf,selected:Vec<PathBuf>,browser:IWebBrowser2,this_pc:bool}
+struct Snapshot{window:HWND,pid:u32,folder:PathBuf,selected:Vec<PathBuf>,browser:IWebBrowser2,this_pc:bool,loading:bool}
 impl Snapshot{
     fn namespace(&self)->Option<zsdesk_core::model::explorer::ShellLocation>{
         use zsdesk_core::model::explorer::ShellLocation;
@@ -196,11 +197,11 @@ fn supported_source(folder:&Path,selected:&[PathBuf])->bool {
 }
 
 fn read_snapshot(browser:&IWebBrowser2,window:HWND,pid:u32)->windows::core::Result<Snapshot>{
-    snapshot_for_handoff(browser,window,pid,false)
+    snapshot_for_handoff(browser,window,pid,None)
 }
-fn snapshot_for_handoff(browser:&IWebBrowser2,window:HWND,pid:u32,preparing_wechat:bool)->windows::core::Result<Snapshot>{
+fn snapshot_for_handoff(browser:&IWebBrowser2,window:HWND,pid:u32,observing:Option<bool>)->windows::core::Result<Snapshot>{
     let busy=unsafe{browser.Busy()}.is_ok_and(|busy|busy.as_bool());
-    if busy&&!preparing_wechat{return Err(E_PENDING.into());}
+    if busy && observing.is_none(){return Err(E_PENDING.into());}
     // Document.SelectedItems can still be empty while the active DefView
     // already has the /select target. Prefer the live view and fall back to
     // Automation on providers that do not expose IShellBrowser.
@@ -220,11 +221,12 @@ fn snapshot_for_handoff(browser:&IWebBrowser2,window:HWND,pid:u32,preparing_wech
             (folder,selected)
         }
     };
-    // A busy browser is never enough to finish a handoff. During preparation
-    // only, preserve an already selected file in a known WeChat directory.
-    if busy && (!wechat::message_folder(&folder)||selected.len()!=1){return Err(E_PENDING.into());}
+    // A fast /select can be visible only during enumeration, including AFTER
+    // the mask was acknowledged. This evidence may be remembered, never sent
+    // or used for a close until the source is read again and no longer busy.
+    if busy && !wechat::can_observe_loading(observing,&folder,&selected){return Err(E_PENDING.into());}
     let this_pc=folder.to_string_lossy().eq_ignore_ascii_case("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
-    Ok(Snapshot{window,pid,folder,selected,browser:browser.clone(),this_pc})
+    Ok(Snapshot{window,pid,folder,selected,browser:browser.clone(),this_pc,loading:busy})
 }
 
 fn automation_location(browser:&IWebBrowser2)->windows::core::Result<(PathBuf,Vec<PathBuf>)>{
@@ -283,8 +285,8 @@ fn snapshots_for(shell:&IShellWindows,requested:Option<&HashMap<isize,bool>>)->R
         *counts.entry(window.0 as isize).or_insert(0usize)+=1;
         if !unsafe{browser.FullName()}.is_ok_and(|name|same_path(Path::new(&name.to_string()),&explorer)){continue;}
         if let Some(identity)=visibility_guard::identity(window) {
-            let preparing_wechat=requested.and_then(|windows|windows.get(&(window.0 as isize))).copied().unwrap_or(false);
-            if let Ok(snapshot)=snapshot_for_handoff(&browser,window,identity.pid,preparing_wechat){result.push(snapshot);}
+            let observing=requested.and_then(|windows|windows.get(&(window.0 as isize))).copied();
+            if let Ok(snapshot)=snapshot_for_handoff(&browser,window,identity.pid,observing){result.push(snapshot);}
         }
     }
     let multiple=counts.iter().filter_map(|(window,count)|(*count>1).then_some(*window)).collect();
@@ -500,7 +502,7 @@ fn activate_from_source(profile:&Path,snapshot:&Snapshot,target:HWND,launched:&m
     }Ok(false)
 }
 fn update_candidate(profile:&Path,guard:&Connection,dispatch:&mut Dispatch,candidate:&mut Candidate,snapshot:&Snapshot)->Result<()>{
-    if !candidate.hidden || candidate.committed {
+    if snapshot.loading || !candidate.hidden || candidate.committed {
         // Only a supported snapshot followed by the guard acknowledgement
         // grants permission to navigate or close a source window.
         return Ok(());
@@ -684,7 +686,7 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                 if !candidates.is_empty(){
                     if shell.is_none(){shell=unsafe{CoCreateInstance::<_,IShellWindows>(&ShellWindows,None,CLSCTX_LOCAL_SERVER)}.ok();}
                     let requested:HashMap<_,_>=candidates.values().filter(|c|!c.committed && guard.active(&c.lease))
-                        .map(|c|(c.lease.identity.window,c.lease.wechat&&!c.hidden)).collect();
+                        .map(|c|(c.lease.identity.window,c.lease.wechat)).collect();
                     if let Some(value)=shell.as_ref().filter(|_|!requested.is_empty()){match snapshots_for(value,Some(&requested)){
                         Ok(mut batch)=>{
                             if signal.stopped(){break;}
@@ -697,6 +699,11 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                                     // The first usable snapshot can be the only one with the item.
                                     // Capture it before waiting for the guard's acknowledgement.
                                     candidate.observe_source(snapshot,visibility_guard::now());
+                                    if snapshot.loading {
+                                        candidate.observed=None;
+                                        candidate.confirmed=false;
+                                        continue;
+                                    }
                                     if !candidate.hidden {
                                         // A successful snapshot identifies a supported folder.
                                         // Wait for the guard's acknowledgement before dispatch.

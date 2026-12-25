@@ -18,7 +18,14 @@ static SERIAL:AtomicU64=AtomicU64::new(1);
 fn normal_text_percent()->u16 { 100 }
 fn default_rename_key()->(u32,u16){(0,windows::Win32::UI::Input::KeyboardAndMouse::VK_F2.0)}
 #[derive(Clone,Serialize,Deserialize)]
-struct Request{#[serde(default="default_rename_key")] rename_key:(u32,u16),#[serde(default="normal_text_percent")] text_percent:u16,parent:u32,owner:isize,path:PathBuf,provider:PreviewProviderPreference,dark:bool,hover:bool,generation:u64,close:bool,embedded:Option<[i32;4]>}
+struct Request{
+    #[serde(default)] details:bool,
+    #[serde(default)] multiple:Option<(usize,Option<u64>)>,
+    #[serde(default="default_rename_key")] rename_key:(u32,u16),
+    #[serde(default="normal_text_percent")] text_percent:u16,
+    parent:u32,owner:isize,path:PathBuf,provider:PreviewProviderPreference,
+    dark:bool,hover:bool,generation:u64,close:bool,embedded:Option<[i32;4]>
+}
 #[derive(Serialize,Deserialize)]
 struct Status{pid:u32,hwnd:isize,generation:u64,ready:bool,kind:String,notice:String}
 
@@ -56,9 +63,9 @@ pub(super) struct PreviewProcess {
 }
 impl PreviewProcess {
     pub(super) fn open_with_options(owner:HWND,path:&Path,provider:PreviewProviderPreference,dark:bool,hover:bool)->Result<Self>{
-        Self::open_impl(owner,path,provider,dark,hover,None)
+        Self::open_impl(owner,path,provider,dark,hover,None,false)
     }
-    fn open_impl(owner:HWND,path:&Path,provider:PreviewProviderPreference,dark:bool,hover:bool,embedded:Option<[i32;4]>)->Result<Self>{
+    fn open_impl(owner:HWND,path:&Path,provider:PreviewProviderPreference,dark:bool,hover:bool,embedded:Option<[i32;4]>,details:bool)->Result<Self>{
         let root=std::env::var_os("ZSDESK_PREVIEW_ROOT").map(PathBuf::from)
             .unwrap_or_else(||dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join(crate::edition::profile_name()).join("previews"));
         if !root.is_absolute(){bail!("{}", zsdesk_core::tr_format!("预览缓存目录必须是绝对路径"));}
@@ -66,7 +73,7 @@ impl PreviewProcess {
         let workspace=root.join(format!("preview-{}-{}-{}",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
         fs::create_dir(&workspace)?;
-        let request=Request{rename_key:default_rename_key(),text_percent:100,parent:std::process::id(),owner:owner.0 as isize,path:path.to_path_buf(),provider,dark,hover,generation:1,close:false,embedded};
+        let request=Request{details,multiple:None,rename_key:default_rename_key(),text_percent:100,parent:std::process::id(),owner:owner.0 as isize,path:path.to_path_buf(),provider,dark,hover,generation:1,close:false,embedded};
         // Errors before spawning still own this newly created protocol directory.
         let prepared=(||->Result<_>{
             write_json(&workspace.join("request.json"),&request)?;
@@ -130,8 +137,11 @@ impl PreviewProcess {
         if let Err(error)=write_json(&self.workspace.join("request.json"),&self.request){self.request.dark=previous;return Err(error);}Ok(())
     }
     pub(super) fn update(&mut self,path:&Path)->Result<()>{
-        if self.request.path==path{return Ok(());}
-        let mut next=self.request.clone();next.path=path.into();next.generation=next.generation.wrapping_add(1);
+        self.update_selection(path,None)
+    }
+    fn update_selection(&mut self,path:&Path,multiple:Option<(usize,Option<u64>)>)->Result<()>{
+        if self.request.path==path && self.request.multiple==multiple{return Ok(());}
+        let mut next=self.request.clone();next.path=path.into();next.multiple=multiple;next.generation=next.generation.wrapping_add(1);
         // A failed IPC write must not acknowledge a selection the helper never saw.
         write_json(&self.workspace.join("request.json"),&next)?;
         self.request=next;self.started=Instant::now();self.ready.set(false);Ok(())
@@ -248,7 +258,11 @@ fn run_worker(path:&Path)->Result<()>{
     let load=|preview:&mut super::quick_preview::QuickPreview,request:&Request|->Result<()>{
         let hwnd=preview.window();
         write_json(&status_path,&Status{pid:std::process::id(),hwnd:hwnd.0 as isize,generation:request.generation,ready:false,kind:"loading".into(),notice:String::new()})?;
-        preview.update(&request.path)?;
+        if request.details && request.embedded.is_some() {
+            preview.update_details(&request.path,request.multiple);
+        } else {
+            preview.update(&request.path)?;
+        }
         let (kind,notice)=preview.status();
         write_json(&status_path,&Status{pid:std::process::id(),hwnd:hwnd.0 as isize,generation:request.generation,ready:true,kind,notice})
     };
@@ -272,6 +286,7 @@ fn run_worker(path:&Path)->Result<()>{
             use windows::Win32::UI::Input::KeyboardAndMouse::*;
             let ctrl=unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0;let alt=unsafe{GetKeyState(VK_MENU.0 as i32)}<0;
             let action=match message.wParam.0 as u16{
+                key if key==VK_P.0&&alt&&unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0=>Some(crate::commands::Command::ToggleDetails),
                 key if key==VK_P.0&&alt=>Some(crate::commands::Command::TogglePreview),
                 key if key==VK_L.0&&ctrl=>Some(crate::commands::Command::FocusAddress),
                 key if key==VK_F11.0=>Some(crate::commands::Command::ToggleFullscreen),
@@ -308,13 +323,14 @@ pub(super) fn selected_preview_request(slot:&super::Slot)->Option<(PathBuf,Previ
     Some((path,snapshot.provider,snapshot.dark))
 }
 
-fn pane_context(slot:&super::Slot)->Option<([i32;4],PreviewProviderPreference,bool)>{
+fn pane_context(slot:&super::Slot)->Option<([i32;4],PreviewProviderPreference,bool,bool)>{
     slot.try_borrow().ok().and_then(|slot|slot.as_ref().and_then(|state|state.preview_rect.map(|rect|
-        ([rect.x,rect.y,rect.width,rect.height],state.session.ui.preview_provider,state.dark))))
+        ([rect.x,rect.y,rect.width,rect.height],state.session.ui.preview_provider,state.dark,state.adjustable_details()))))
 }
 pub(super) fn sync_pane(owner:HWND,slot:&super::Slot,pane:&mut Option<PreviewProcess>){
     let context=pane_context(slot);
-    let Some((bounds,provider,dark))=context else{*pane=None;return;};
+    let Some((bounds,provider,dark,details))=context else{*pane=None;return;};
+    if pane.as_ref().is_some_and(|p|p.request.details!=details){*pane=None;}
     let focus=unsafe{windows::Win32::UI::Input::KeyboardAndMouse::GetFocus()};
     if super::text_input_window(focus) && slot.try_borrow().ok().is_some_and(|s|s.as_ref().is_some_and(|w|w.file_view_for_input(focus).is_some())){
         if let Some(pane)=pane.as_mut(){pane.layout(bounds);}
@@ -324,22 +340,28 @@ pub(super) fn sync_pane(owner:HWND,slot:&super::Slot,pane:&mut Option<PreviewPro
     let identity=snapshot.as_ref().map(|snapshot|snapshot.identity.clone());
     // The 100 ms supervision timer must not continuously enter Shell to fetch
     // the same selection. The native selection revision invalidates this cache.
-    let unchanged=identity.is_some() && pane.as_ref().is_some_and(|pane|pane.selection==identity);
+    let multiple=if details && identity.is_some() {
+        slot.try_borrow().ok().and_then(|s|s.as_ref().and_then(|state|{
+            let status=&state.view_status;
+            (status.selected>1).then_some((status.selected,status.selected_bytes))
+        }))
+    } else { None };
+    let unchanged=identity.is_some() && pane.as_ref().is_some_and(|pane|pane.selection==identity && pane.request.multiple==multiple);
     let parent_file=slot.try_borrow().ok().and_then(|s|s.as_ref().and_then(|state|state.columns.preview_file.clone()));
     let from_parent=parent_file.is_some();
-    let path=if let Some(file)=parent_file {file} else if unchanged {pane.as_ref().unwrap().request.path.clone()}
+    let path=if multiple.is_some(){PathBuf::new()}else if let Some(file)=parent_file {file} else if unchanged {pane.as_ref().unwrap().request.path.clone()}
         else{snapshot.as_ref().and_then(|snapshot|snapshot.selected_path(slot)).unwrap_or_default()};
     // A COM callback may have switched tabs, moved a pane or closed the window.
     if snapshot.as_ref().is_some_and(|snapshot|!snapshot.current(slot,true))||pane_context(slot)!=context{return;}
     if pane.as_ref().is_some_and(|pane|pane.replace_pane(provider,&path)){*pane=None;}
     if pane.is_none(){
-        match PreviewProcess::open_impl(owner,&path,provider,dark,false,Some(bounds)){
+        match PreviewProcess::open_impl(owner,&path,provider,dark,false,Some(bounds),details){
             Ok(process)=>*pane=Some(process),
             Err(error)=>if let Ok(mut slot)=slot.try_borrow_mut(){if let Some(state)=slot.as_mut(){state.show_message(zsdesk_core::tr_format!("无法打开预览窗格：{error}", error=error));}},
         }
     }
     if let Some(pane)=pane.as_mut(){
-        if pane.update(&path).is_ok(){pane.selection=if from_parent{None}else{identity};}
+        if pane.update_selection(&path,multiple).is_ok(){pane.selection=if from_parent{None}else{identity};}
         let _=pane.set_dark(dark);pane.layout(bounds);
     }
 }
@@ -364,7 +386,7 @@ mod lifecycle_tests {
         fs::create_dir_all(&root)?;
         let workspace=root.join(format!("preview-exit-test-{}-{}",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&workspace)?;
-        let request=Request{rename_key:default_rename_key(),text_percent:100,parent:std::process::id(),owner:0,path:root.join("selected-document.txt"),
+        let request=Request{details:false,multiple:None,rename_key:default_rename_key(),text_percent:100,parent:std::process::id(),owner:0,path:root.join("selected-document.txt"),
             provider:PreviewProviderPreference::System,dark:false,hover:false,generation:1,close:false,
             embedded:embedded.then_some([0,0,200,200])};
         write_json(&workspace.join("request.json"),&request)?;

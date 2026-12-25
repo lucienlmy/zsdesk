@@ -137,6 +137,8 @@ pub struct NamespaceTreeHost {
     events: INameSpaceTreeControlEvents,
     _filter: IShellItemFilter,
     quick_access: Option<IShellItem>,
+    network: Option<IShellItem>,
+    network_index: i32,
     _quick_access_changes: Option<super::notify::ChangeNotify>,
     advise_cookie: u32,
     hwnd: HWND,
@@ -224,12 +226,21 @@ impl NamespaceTreeHost {
                 let _ = unsafe { tree.AppendRoot(&libraries, enum_flags, NSTCRS_VISIBLE.0 as u32, None) };
             }
         }
-        for (folder,visible) in [(&FOLDERID_RecycleBinFolder,options.show_recycle_bin),(&FOLDERID_NetworkFolder,options.show_network)] {
-            if !visible{continue;}
-            if let Ok(item) = unsafe { SHGetKnownFolderItem::<IShellItem>(folder, KF_FLAG_DEFAULT, None) } {
+        if options.show_recycle_bin {
+            if let Ok(item) = unsafe { SHGetKnownFolderItem::<IShellItem>(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None) } {
                 let _ = unsafe { tree.AppendRoot(&item, enum_flags, NSTCRS_VISIBLE.0 as u32, &filter) };
             }
         }
+        // The Network root precedes Linux. Remember its slot even when the
+        // initial settings hide it, so a toggle never has to rebuild the tree.
+        let network_index = unsafe { tree.GetRootItems().and_then(|items| items.GetCount()) }
+            .map_or(-1, |n| n as i32);
+        let network = if options.show_network {
+            unsafe { SHGetKnownFolderItem::<IShellItem>(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None) }
+                .ok().filter(|item| unsafe {
+                    tree.AppendRoot(item, enum_flags, NSTCRS_VISIBLE.0 as u32, &filter)
+                }.is_ok())
+        } else { None };
 
         // Bind the installed WSL namespace lazily. Expanding it is the first
         // operation that should enumerate distributions or start a VM.
@@ -243,14 +254,14 @@ impl NamespaceTreeHost {
 
         let syncing=Rc::new(Cell::new(0));
         let last_location=Rc::new(RefCell::new(None));
-        let pending_sync=Rc::new(PendingTreeSync{pins:Default::default(),tree:tree.clone(),hwnd,native_tree:Cell::new(HWND::default()),syncing:syncing.clone(),
+        let pending_sync=Rc::new(PendingTreeSync{owner:parent,pressed:Cell::new(None),pins:Default::default(),tree:tree.clone(),hwnd,native_tree:Cell::new(HWND::default()),syncing:syncing.clone(),
             generation:Rc::new(Cell::new(0)),request:RefCell::new(None),last_location:last_location.clone()});
         let events: INameSpaceTreeControlEvents = TreeEvents { hwnd: parent.0 as isize, syncing: syncing.clone(),pending_sync:Rc::downgrade(&pending_sync) }.into();
         let advise_cookie = unsafe { tree.TreeAdvise(&events)? };
         PENDING_SYNCS.with(|pending|{pending.borrow_mut().insert(hwnd.0 as isize,Rc::downgrade(&pending_sync));});
         let changes = quick_access.as_ref().and_then(super::pidl::item_pidl).and_then(|pidl|
             super::notify::ChangeNotify::quick_access(parent, super::WM_QUICK_ACCESS_CHANGED, pidl));
-        let host = Self { tree, events, _filter: filter, quick_access, _quick_access_changes: changes, advise_cookie, hwnd, last_location,
+        let host = Self { tree, events, _filter: filter, quick_access, network, network_index, _quick_access_changes: changes, advise_cookie, hwnd, last_location,
             last_auto_expand: Cell::new(false), syncing,pending_sync,bounds:Cell::new(bounds),libraries_visible,spacing:options.spacing,style:options.style };
         if let Some(view) = host.tree_view() {
             unsafe {SetWindowSubclass(view,Some(tree_sync_subclass),SYNC_TIMER,hwnd.0 as usize)}.ok()?;
@@ -285,6 +296,29 @@ impl NamespaceTreeHost {
         else{unsafe{let _=RemovePropW(view,key);}}
     }
     pub fn hwnd(&self) -> HWND { self.hwnd }
+    /// Keep the live TreeView, event sink, focus and expanded drive branches.
+    /// Removing a selected root can synchronously report a click on its neighbour.
+    pub fn set_network_visible(&mut self, visible: bool) -> Result<()> {
+        if visible == self.network.is_some() { return Ok(()); }
+        self.pending_sync.cancel();
+        let _scope = TreeSyncScope::new(self.hwnd, self.syncing.clone(), self.pending_sync.generation.clone());
+        if let Some(item) = &self.network {
+            unsafe { self.tree.RemoveRoot(item)?; }
+            self.network = None;
+        } else {
+            let item = unsafe { SHGetKnownFolderItem::<IShellItem>(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None)? };
+            let style = NSTCRS_VISIBLE.0 as u32;
+            unsafe {
+                if self.network_index >= 0 {
+                    self.tree.InsertRoot(self.network_index, &item, navigation_enum_flags(), style, &self._filter)?;
+                } else {
+                    self.tree.AppendRoot(&item, navigation_enum_flags(), style, &self._filter)?;
+                }
+            }
+            self.network = Some(item);
+        }
+        Ok(())
+    }
     /// Borrow the live Shell tree on its owning STA for navigation context menus.
     /// The menu handler must use the clicked Shell item, never the file view's selection.
     pub fn menu_control(&self) -> Option<(HWND, INameSpaceTreeControl)> {
@@ -525,6 +559,8 @@ struct TreeSyncRequest {
 }
 
 struct PendingTreeSync {
+    owner:HWND,
+    pressed:Cell<Option<isize>>,
     pins:quick_pins::Pins,
     tree:INameSpaceTreeControl,
     hwnd:HWND,
@@ -542,6 +578,7 @@ impl PendingTreeSync {
         if owned {let _=unsafe {KillTimer(Some(self.hwnd),SYNC_TIMER)};}
     }
     fn cancel(&self) {
+        self.pressed.set(None);
         self.generation.set(self.generation.get().wrapping_add(1));
         self.request.borrow_mut().take();self.stop_timer();
     }
@@ -604,10 +641,55 @@ unsafe extern "system" fn tree_sync_timer(hwnd:HWND,_message:u32,id:usize,_time:
     if let Some(pending)=pending {pending.advance();}
 }
 
+fn row_at(view: HWND, lp: LPARAM) -> Option<isize> {
+    use windows::Win32::UI::Controls::{TVHITTESTINFO,TVHT_ONITEMICON,TVHT_ONITEMLABEL,TVHT_ONITEMRIGHT,TVM_HITTEST};
+    let mut hit=TVHITTESTINFO::default();
+    hit.pt.x=lp.0 as i16 as i32;
+    hit.pt.y=(lp.0 >> 16) as i16 as i32;
+    let node=unsafe {SendMessageW(view,TVM_HITTEST,None,Some(LPARAM(&mut hit as *mut _ as isize)))}.0;
+    (node!=0 && hit.flags.0 & (TVHT_ONITEMICON|TVHT_ONITEMLABEL|TVHT_ONITEMRIGHT).0!=0).then_some(node)
+}
+
+// Some Shell versions select the row without sending OnItemClick after
+// rebuilding a namespace control. Only a real left click on that very row
+// can use this fallback. The usual OnItemClick cancels the pending press.
+fn finish_row_click(pending:&PendingTreeSync, view:HWND, lp:LPARAM) {
+    use windows::Win32::UI::Controls::TVM_GETNEXTITEM;
+    let Some(pressed)=pending.pressed.take() else{return;};
+    if view!=pending.native_tree.get() || row_at(view,lp)!=Some(pressed) {return;}
+    let selected=unsafe {SendMessageW(view,TVM_GETNEXTITEM,Some(WPARAM(TVGN_CARET as usize)),None)}.0;
+    if selected!=pressed {return;}
+    let stamp=pending.generation.get();
+    let Ok(items)=(unsafe{pending.tree.GetSelectedItems()})else{return;};
+    if unsafe{items.GetCount()}.ok()!=Some(1){return;}
+    let Ok(item)=(unsafe{items.GetItemAt(0)})else{return;};
+    if stamp==pending.generation.get() && pending.native_tree.get()==view {
+        post_tree_item(pending.owner,&item,false);
+    }
+}
+
 unsafe extern "system" fn tree_sync_subclass(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM,id:usize,reference:usize)->LRESULT {
+    use windows::Win32::UI::{Input::KeyboardAndMouse::{GetKeyState,VK_LBUTTON},
+        WindowsAndMessaging::{WM_LBUTTONDOWN,WM_LBUTTONUP,WM_CANCELMODE,WM_MOUSEMOVE}};
     let pending=PENDING_SYNCS.with(|pending|pending.borrow().get(&(reference as isize)).and_then(Weak::upgrade));
     if let Some(pending)=pending.filter(|pending|pending.native_tree.get()==hwnd) {
         if let Some(value)=pending.pins.message(hwnd,message,wp,lp){return value;}
+        if message==WM_LBUTTONDOWN || message==WM_LBUTTONUP {
+            if message==WM_LBUTTONDOWN {
+                pending.cancel();
+                pending.pressed.set(row_at(hwnd,lp));
+            }
+            let result=unsafe{DefSubclassProc(hwnd,message,wp,lp)};
+            // Native drag detection can consume the button-up inside DefSubclassProc.
+            if message==WM_LBUTTONUP || unsafe{GetKeyState(VK_LBUTTON.0 as i32)}>=0 {
+                finish_row_click(&pending,hwnd,lp);
+            }
+            return result;
+        }
+        if message==WM_CANCELMODE || message==WM_MOUSEMOVE &&
+            pending.pressed.get().is_some_and(|node|row_at(hwnd,lp)!=Some(node)) {
+            pending.pressed.set(None);
+        }
         // Native SetItemState collapse does not consistently raise the namespace
         // state-changing event. Observe the underlying TreeView command instead.
         // TVE_TOGGLE also contains COLLAPSE's bit and represents a user decision.
@@ -746,11 +828,14 @@ struct TreeEvents {
 impl TreeEvents {
     fn cancel_sync(&self) {if let Some(pending)=self.pending_sync.upgrade(){pending.cancel();}}
     fn post_item(&self, item: &IShellItem, new_tab: bool) {
-        let Some(location) = (unsafe { location_from_shell_item(item) }) else { return };
-        let location = Box::into_raw(Box::new(location));
-        if unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_TREE_NAVIGATE, WPARAM(new_tab as usize), LPARAM(location as isize)) }.is_err() {
-            unsafe { drop(Box::from_raw(location)); }
-        }
+        post_tree_item(HWND(self.hwnd as *mut _),item,new_tab);
+    }
+}
+fn post_tree_item(owner:HWND,item:&IShellItem,new_tab:bool) {
+    let Some(location) = (unsafe { location_from_shell_item(item) }) else { return };
+    let location = Box::into_raw(Box::new(location));
+    if unsafe { PostMessageW(Some(owner), WM_TREE_NAVIGATE, WPARAM(new_tab as usize), LPARAM(location as isize)) }.is_err() {
+        unsafe { drop(Box::from_raw(location)); }
     }
 }
 
@@ -1144,10 +1229,11 @@ mod tests {
         let pc_item=unsafe {shell_item(&ShellLocation::ThisPc)?};
         assert!(unsafe {host.tree.GetItemState(&pc_item,NSTCIS_EXPANDED.0 as u32)?}&NSTCIS_EXPANDED.0 as u32!=0,
             "This PC startup did not expand the This PC root");
-        if let Ok(quick)=unsafe {shell_item(&launch_location(Some(2)))} {
-            if let Ok(state)=unsafe {host.tree.GetItemState(&quick,NSTCIS_EXPANDED.0 as u32)} {
-                assert_eq!(state&NSTCIS_EXPANDED.0 as u32,0,"This PC startup expanded Quick access");
-            }
+        // The pinned Quick access folders are expanded independently of
+        // the startup location. Use the root that was actually registered.
+        if let Some(quick)=host.quick_access.as_ref() {
+            let state=unsafe {host.tree.GetItemState(quick,NSTCIS_EXPANDED.0 as u32)}?;
+            assert_ne!(state&NSTCIS_EXPANDED.0 as u32,0,"Quick access lost its startup expansion");
         }
         unsafe {host.tree.SetItemState(&pc_item,NSTCIS_EXPANDED.0 as u32,0)?;
             host.select_location_with_policy(&ShellLocation::ThisPc,false);}

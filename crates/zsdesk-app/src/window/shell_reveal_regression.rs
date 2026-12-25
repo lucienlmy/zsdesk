@@ -171,7 +171,7 @@ fn native_forwarded_burst_opens_one_tab_and_confirms_late_selection() -> Result<
         let _apartment = Apartment;
         let root = output.join(format!("burst-{}", std::process::id()));
         let initial = root.join("initial");
-        let folder = root.join("中文 fixture");
+        let folder = root.join(r"中文 fixture\xwechat_files\wxid_test\msg\file\2026-12");
         fs::create_dir_all(&initial)?;
         for i in 0..180 {fs::write(initial.join(format!("cold-{i:03}.txt")),b"first open")?;}
         let launch_file=initial.join("cold-156.txt");
@@ -268,6 +268,9 @@ fn native_forwarded_burst_opens_one_tab_and_confirms_late_selection() -> Result<
         let far_request=encode(&folder,std::slice::from_ref(&far)).unwrap();
         ensure!(send(COPYDATA_TAG,&far_request),"long-list reveal refused");
         wait_for("long-list selection not visible",||send(VERIFY_TAG,&far_request))?;
+        // Exercise a late sort AFTER the old 350 ms + 700 ms confirmation pair.
+        let settled=Instant::now()+Duration::from_millis(1500);
+        while Instant::now()<settled {pump();thread::sleep(Duration::from_millis(6));}
         {
             use windows::Win32::UI::Shell::{IFolderView2, SVSI_ENSUREVISIBLE};
             let slot=runner.slot.borrow();
@@ -318,7 +321,7 @@ fn native_forwarded_burst_opens_one_tab_and_confirms_late_selection() -> Result<
     }).join().map_err(|_| anyhow::anyhow!("burst fixture panicked")).and_then(|value| value);
     let until = Instant::now() + Duration::from_secs(3);
     while unsafe { CloseDesktop(desktop) } == 0 {
-        ensure!(Instant::now() < until, "release private desktop");
+        ensure!(Instant::now() < until, "release private desktop: {:?}, reveal result: {result:?}", std::io::Error::last_os_error());
         thread::sleep(Duration::from_millis(20));
     }
     result

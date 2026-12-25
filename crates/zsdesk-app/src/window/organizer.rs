@@ -94,7 +94,8 @@ impl WindowState {
         let ui = &self.session.ui;
         let l = &self.layout;
         let row = l.command_row;
-        if ui.quick_sort_bar && !row.is_empty() && l.status.height > 0 && parent.is_some() {
+        let searching = matches!(self.current_location(), ShellLocation::Search {..});
+        if ui.quick_sort_bar && !row.is_empty() && l.status.height > 0 && (parent.is_some() || searching) {
             let pane =
                 |id: &CommandId| matches!(id, CommandId::PreviewPane | CommandId::DetailsPane);
             let y = row.y + (row.height - self.s(30)) / 2;
@@ -114,8 +115,8 @@ impl WindowState {
                 .min()
                 .unwrap_or(row.right())
                 - self.s(8);
-            let mut order = vec![0, 1, 2, 3, 4];
-            if ui.media_resolution {
+            let mut order = if searching { vec![0, 1, 3] } else { vec![0, 1, 2, 3, 4] };
+            if ui.media_resolution && !searching {
                 order.insert(2, 5);
             }
             if row.height <= self.s(50) {
@@ -406,7 +407,8 @@ impl WindowState {
     pub(super) fn quick_sort(&mut self, index: usize) {
         if self.pending.is_some()
             || self.picker.is_some()
-            || self.current_location().as_path().is_none()
+            || (self.current_location().as_path().is_none()
+                && !(matches!(self.current_location(), ShellLocation::Search {..}) && matches!(index,0|1|3)))
         {
             return;
         }
@@ -421,6 +423,7 @@ impl WindowState {
         } else if let Some(&column) = FIELDS.get(index) {
             self.media.cancel();
             self.shell_result(self.browser.as_ref().map(|b| b.set_sort(column, asc)));
+            self.sync_search_sort();
             self.refresh_sort_buttons();
         }
     }

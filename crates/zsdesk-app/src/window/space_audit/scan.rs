@@ -19,7 +19,7 @@ mod files;
 #[path = "review.rs"]
 mod review;
 use review::Review;
-pub(super) use review::{apply_choice, Action};
+pub(super) use review::{apply_choice, Action, Inspection};
 const SKIP_ATTRIBUTES: u32 = 0x400 | 0x1000 | 0x40000 | 0x400000; // reparse, offline, recall
 const MAX_ROOTS: usize = 40;
 const MAX_DIRS: usize = 20_000;
@@ -43,7 +43,7 @@ struct Rules {
     recent_days: u16,
     user_caches: bool,
     #[serde(skip)]
-    extended_apps:bool,
+    extended_apps: bool,
     custom: Vec<Custom>,
     keep_versions: usize,
     protect: Vec<PathBuf>,
@@ -58,7 +58,7 @@ impl Default for Rules {
             depth: 3,
             recent_days: 14,
             user_caches: true,
-            extended_apps:false,
+            extended_apps: false,
             custom: vec![],
             keep_versions: 3,
             protect: vec![],
@@ -128,11 +128,13 @@ impl Rules {
         Ok(r)
     }
     fn blocked(&self, p: &Path) -> bool {
-        forbidden(p)
-            || (!self.exclude.is_empty() && {
-                let k = key(p);
-                self.exclude.iter().any(|x| k.starts_with(x))
-            })
+        forbidden(p) || database(p) || self.excluded(p)
+    }
+    fn excluded(&self, p: &Path) -> bool {
+        !self.exclude.is_empty() && {
+            let k = key(p);
+            self.exclude.iter().any(|x| k.starts_with(x))
+        }
     }
 }
 fn key(p: &Path) -> PathBuf {
@@ -143,6 +145,80 @@ fn name(p: &Path) -> String {
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase()
+}
+// Stop before opening files (including during duplicate/ZIP comparison).
+fn database(p: &Path) -> bool {
+    let n = name(p);
+    matches!(
+        n.as_str(),
+        "db" | "db_storage"
+            | "database"
+            | "databases"
+            | "leveldb"
+            | "indexeddb"
+            | "local storage"
+            | "session storage"
+            | "msgdb"
+            | "sqlite"
+            | "cookies"
+            | "history"
+            | "login data"
+            | "web data"
+            | "current"
+            | "lock"
+    ) || n.starts_with("manifest-")
+        || n.ends_with(".leveldb")
+        || n.ends_with(".indexeddb")
+        || n.strip_suffix(".log")
+            .is_some_and(|v| v.len() >= 6 && v.bytes().all(|b| b.is_ascii_digit()))
+        || n.split('.').skip(1).any(|s| {
+            matches!(
+                s.split('-').next().unwrap_or(""),
+                "db" | "db3"
+                    | "sqlite"
+                    | "sqlite3"
+                    | "sqlitedb"
+                    | "dbcrypt"
+                    | "mdb"
+                    | "accdb"
+                    | "edb"
+                    | "ldb"
+                    | "sst"
+                    | "dbx"
+                    | "dbwc"
+                    | "wal"
+                    | "shm"
+                    | "sqlite2"
+                    | "mdf"
+                    | "ldf"
+                    | "dbstore"
+            )
+        })
+}
+fn chat_storage(p: &Path) -> bool {
+    matches!(
+        name(p).as_str(),
+        "wechat files"
+            | "weixin files"
+            | "xwechat_files"
+            | "tencent files"
+            | "wxwork"
+            | "dingtalk"
+            | "dingtalk files"
+            | "dingding"
+            | "钉钉"
+            | "飞书"
+            | "feishu"
+            | "lark"
+            | "larksuite"
+            | "feishu files"
+            | "lark files"
+            | "wechat"
+            | "xwechat"
+            | "qq"
+            | "qqnt"
+            | "nt_qq"
+    )
 }
 fn forbidden(p: &Path) -> bool {
     (name(p) == "windows" && p.parent().is_some_and(|p| p.file_name().is_none()))
@@ -157,10 +233,13 @@ fn forbidden(p: &Path) -> bool {
                 | ".codex"
                 | "$recycle.bin"
                 | "system volume information"
+                | "windows.old"
+                | "driverstore"
                 | "program files"
                 | "program files (x86)"
                 | "wps cloud files"
                 | "wechat files"
+                | "weixin files"
                 | "xwechat_files"
                 | "tencent files"
                 | "onedrive"
@@ -195,6 +274,11 @@ fn bundled_demo(path: &Path) -> bool {
         .is_some_and(|demo| path.starts_with(demo))
 }
 fn allowed(root: &Path, rules: &Rules) -> bool {
+    checked_path(root, rules, None)
+}
+// Only the metadata-only attachment reader may enter a known chat container.
+// Exclusions, keep markers and component-by-component link checks still apply.
+fn checked_path(root: &Path, rules: &Rules, container: Option<&Path>) -> bool {
     if !local(root) {
         return false;
     }
@@ -214,9 +298,9 @@ fn allowed(root: &Path, rules: &Rules) -> bool {
         part.push(c);
         if matches!(c, Component::Normal(_)) {
             let blocked = rules.blocked(&part)
-                && !(demo
-                    && name(&part) == "releases"
-                    && !rules.exclude.iter().any(|x| key(&part).starts_with(x)));
+                && !((demo && name(&part) == "releases"
+                    || container == Some(part.as_path()) && chat_storage(&part))
+                    && !rules.excluded(&part));
             if blocked || !plain_dir(&part) || held(&part) {
                 return false;
             }
@@ -235,6 +319,18 @@ pub(super) struct Item {
     pub count: u64,
     pub sample: PathBuf,
     pub review: Option<Review>,
+}
+impl Item {
+    pub(super) fn is_attachment(&self) -> bool {
+        self.review
+            .as_ref()
+            .is_some_and(|r| matches!(r.inspection, Inspection::Attachments(_)))
+    }
+    pub(super) fn windows_cleanup(&self) -> bool {
+        self.review
+            .as_ref()
+            .is_some_and(|r| matches!(r.inspection, Inspection::Windows))
+    }
 }
 struct Candidate {
     path: PathBuf,
@@ -283,7 +379,7 @@ fn same_env(p: &Path, v: &str) -> bool {
     env_path(v).is_some_and(|q| key(&q) == key(p))
 }
 
-fn known_roots() -> Vec<(PathBuf, Option<Kind>)> {
+fn known_roots(scope: Option<&Path>, rules: &Rules) -> Vec<(PathBuf, Option<Kind>)> {
     let mut roots = Vec::new();
     let home = dirs::home_dir();
     let local = dirs::data_local_dir();
@@ -364,6 +460,41 @@ fn known_roots() -> Vec<(PathBuf, Option<Kind>)> {
         "",
         Some(Kind("NuGet 包", KEEP)),
     );
+    add(
+        "RUSTUP_HOME",
+        home.as_deref(),
+        ".rustup",
+        "downloads",
+        Some(Kind("Rustup 下载缓存", TOOL)),
+    );
+    add(
+        "YARN_CACHE_FOLDER",
+        local.as_deref(),
+        "Yarn/Cache",
+        "",
+        Some(Kind("Node Yarn 缓存", TOOL)),
+    );
+    add(
+        "PNPM_HOME",
+        local.as_deref(),
+        "pnpm",
+        "store",
+        Some(Kind("Node pnpm 共享存储", KEEP)),
+    );
+    add(
+        "DOTNET_CLI_HOME",
+        home.as_deref(),
+        "",
+        ".dotnet/tools/.store",
+        Some(Kind(".NET 全局工具包", KEEP)),
+    );
+    if let Some(local) = local.filter(|p| scope.is_none_or(|root| key(p).starts_with(key(root)))) {
+        roots.extend(
+            drive::jetbrains::old_caches(&local.join("JetBrains"), rules)
+                .into_iter()
+                .map(|p| (p, Some(Kind("JetBrains 旧版本缓存", REVIEW)))),
+        );
+    }
     roots
 }
 
@@ -430,6 +561,23 @@ fn classify(
     }
     let parent = p.parent()?;
     match n.as_str() {
+        "obj"
+            if has("project.assets.json")
+                && (has("project.nuget.cache")
+                    || files.iter().any(|v| {
+                        v.ends_with(".nuget.g.props") || v.ends_with(".nuget.g.targets")
+                    })) =>
+        {
+            Some(Kind(".NET 中间构建文件", REVIEW))
+        }
+        "cmakefiles"
+            if file(parent, "CMakeCache.txt")
+                && (has("cmake.check_cache")
+                    || has("targetdirectories.txt")
+                    || has("cmakeconfigurelog.yaml")) =>
+        {
+            Some(Kind("CMake 构建缓存", REVIEW))
+        }
         "node_modules" if file(parent, "package.json") => Some(Kind(
             "Node 项目依赖",
             if [
@@ -491,7 +639,11 @@ fn discover(
             .map(|p| (p.clone(), None, false))
             .collect();
         if rules.user_caches {
-            roots.extend(known_roots().into_iter().map(|(p, k)| (p, k, true)));
+            roots.extend(
+                known_roots(None, rules)
+                    .into_iter()
+                    .map(|(p, k)| (p, k, true)),
+            );
         }
         roots
     };
@@ -509,7 +661,7 @@ fn discover(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        if !allowed(&root, rules) {
+        if !allowed(&root, rules) || root.ancestors().any(chat_storage) {
             if !optional {
                 stats.skipped += 1;
             }
@@ -585,6 +737,7 @@ fn discover(
                 }
                 if meta.is_dir() {
                     if rules.blocked(&path)
+                        || chat_storage(&path)
                         || drive::blocked(&path, rules)
                         || matches!(
                             name(&path).as_str(),
@@ -714,7 +867,7 @@ fn measure(c: &Candidate, rules: &Rules, stop: &AtomicBool, budget: &mut usize) 
             }
             let child = entry.path();
             if meta.is_dir() {
-                if rules.blocked(&child) {
+                if rules.blocked(&child) || chat_storage(&child) {
                     return None;
                 }
                 stack.push((child, depth + 1));
@@ -768,10 +921,10 @@ fn measure(c: &Candidate, rules: &Rules, stop: &AtomicBool, budget: &mut usize) 
         sample: sample?,
     })
 }
-pub(super) fn extended_apps(profile:&Path)->bool{
-    let path=profile.with_file_name("cleanup-extended-apps.json");
-    fs::symlink_metadata(&path).is_ok_and(|m|m.is_file()&&regular(&m)&&m.len()==4)
-        &&fs::read(path).is_ok_and(|v|v==b"true")
+pub(super) fn extended_apps(profile: &Path) -> bool {
+    let path = profile.with_file_name("cleanup-extended-apps.json");
+    fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && regular(&m) && m.len() == 4)
+        && fs::read(path).is_ok_and(|v| v == b"true")
 }
 pub(super) fn scan(
     profile: &Path,
@@ -780,8 +933,8 @@ pub(super) fn scan(
     stop: &AtomicBool,
     mut emit: impl FnMut(Event) -> bool,
 ) -> Result<()> {
-    let mut rules=Rules::read(profile)?;
-    rules.extended_apps=extended_apps(profile);
+    let mut rules = Rules::read(profile)?;
+    rules.extended_apps = extended_apps(profile);
     match mode {
         Mode::Drive => drive::run(current.context("drive")?, &rules, stop, &mut emit),
         Mode::Example => drive::example(current.context("demo")?, &rules, stop, &mut emit),
@@ -921,6 +1074,24 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().any(|r| r.kind == tr(PYTHON.0) && r.bytes == 5));
         assert!(rows.iter().all(|r| r.advice.contains("保留")));
+    }
+    #[test]
+    fn build_cache_names_alone_do_not_identify_dotnet_or_cmake() {
+        let f = Fixture::new();
+        for path in [
+            "a/obj/project.assets.json",
+            "a/obj/project.nuget.cache",
+            "b/CMakeCache.txt",
+            "b/CMakeFiles/cmake.check_cache",
+            "c/obj/file",
+            "d/CMakeFiles/CMakeOutput.log",
+        ] {
+            f.put(path, b"1");
+        }
+        let rows = f.read(&Rules::default());
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().any(|r| r.kind == tr(".NET 中间构建文件")));
+        assert!(rows.iter().any(|r| r.kind == tr("CMake 构建缓存")));
     }
     #[test]
     fn tools_need_corresponding_markers() {
@@ -1107,6 +1278,9 @@ fn smart(
     stop: &AtomicBool,
     emit: &mut impl FnMut(Event) -> bool,
 ) -> Result<()> {
+    if drive::chat::selected_folder(root, rules, stop, emit) {
+        return Ok(());
+    }
     smart_roots(root, rules, None, stop, emit)
 }
 fn smart_roots(
@@ -1249,7 +1423,6 @@ mod smart_tests {
 pub(super) fn skipped_detail(detail: String) -> Review {
     Review {
         detail,
-        action: None,
-        other: None,
+        ..Default::default()
     }
 }

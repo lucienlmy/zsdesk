@@ -84,6 +84,7 @@ pub fn selected_view_item_at(view: HWND, position: LPARAM) -> bool {
     menu_target::selected_at(view, position)
 }
 pub fn classify_view_menu_point(view:HWND,source:HWND,position:LPARAM)->ViewMenuTarget{menu_target::classify(view,source,position)}
+pub use menu_target::gesture_background;
 pub fn drawn_menu_open()->bool{drawn_menu::is_open()}
 pub fn drawn_menu_window()->Option<HWND>{drawn_menu::popup_window()}
 pub fn drawn_menu_snapshot()->serde_json::Value{drawn_menu::diagnostic_snapshot()}
@@ -1180,9 +1181,9 @@ unsafe extern "system" fn view_menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     let state = unsafe { &*(data as *const ViewMenuState) };
     let modern = state.modern.get();
     if msg==windows::Win32::UI::WindowsAndMessaging::WM_NOTIFY && lp.0!=0 {
-        use windows::Win32::UI::{Controls::{NMHDR,LVN_BEGINDRAG},Shell::IResultsFolder};
+        use windows::Win32::UI::{Controls::{NMHDR,LVN_BEGINDRAG,LVN_BEGINRDRAG},Shell::IResultsFolder};
         let header=unsafe{&*(lp.0 as *const NMHDR)};
-        if header.code==LVN_BEGINDRAG && state.view.cast::<IFolderView2>().and_then(|folder|unsafe{folder.GetFolder::<IResultsFolder>()}).is_ok() {
+        if matches!(header.code,LVN_BEGINDRAG|LVN_BEGINRDRAG) && state.view.cast::<IFolderView2>().and_then(|folder|unsafe{folder.GetFolder::<IResultsFolder>()}).is_ok() {
             let view=state.view.clone();
             if let Ok(paths)=super::file_transfer::selected_paths(&view) {
                 if !paths.is_empty() && super::file_transfer::drag_paths(hwnd,&paths).is_ok(){return LRESULT(0);}

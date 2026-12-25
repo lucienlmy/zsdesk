@@ -144,7 +144,7 @@ fn parse(args: impl IntoIterator<Item=OsString>) -> Result<Options> {
 }
 
 const MAX_WINDOW_LOCATION_JSON:usize=96*1024;
-fn validate_window_location(location:&ShellLocation)->Result<()>{
+pub(crate) fn validate_window_location(location:&ShellLocation)->Result<()>{
     use std::os::windows::ffi::OsStrExt;
     match location{
         ShellLocation::ThisPc=>{},
@@ -377,6 +377,9 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     let _instance = if opts.new_window { None } else {
         let Some(instance)=crate::instance::enter(&config, requested.as_ref(), selection.as_deref())? else {return Ok(());}; Some(instance)
     };
+    if !opts.new_window && !opts.focus_search && requested.is_none() && opts.profile.is_none() {
+        storage::portable::offer_first_run(&config);
+    }
     let loaded = if config.try_exists()? { Some(storage::load(&config)?) } else { None };
     let session=prepare_window_session(loaded,requested,opts.new_window);
     window::run(session, config, selection, !opts.classic,opts.new_window,opts.focus_search.then_some(opts.search_settings))

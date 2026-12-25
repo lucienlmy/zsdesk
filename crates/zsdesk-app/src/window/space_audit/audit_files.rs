@@ -49,7 +49,34 @@ fn single(p: PathBuf, kind: String, m: &fs::Metadata, advice: &'static str) -> O
         sample: p,
     })
 }
+pub(super) fn recovery_file(p: &Path) -> bool {
+    p.extension().is_some_and(|e| {
+        ["bak", "sv$", "ac$"]
+            .iter()
+            .any(|v| e.eq_ignore_ascii_case(v))
+    })
+}
+pub(super) fn recovery_hint(p: PathBuf, m: &fs::Metadata) -> Option<Item> {
+    if !recovery_file(&p) {
+        return None;
+    }
+    let kind = if p.extension()?.eq_ignore_ascii_case("bak") {
+        "备份文件 (.bak)"
+    } else {
+        "AutoCAD 自动保存与临时文件"
+    };
+    let mut row = single(p, kind.into(), m, "可能用于恢复，仅提示")?;
+    row.review = Some(Review {
+        inspection: Inspection::CadRecovery,
+        detail: "请先核对图纸和备份。自动保存及备份文件不参与回收。".into(),
+        ..Default::default()
+    });
+    Some(row)
+}
 pub(super) fn large_item(p: PathBuf, m: &fs::Metadata) -> Option<Item> {
+    if recovery_file(&p) {
+        return recovery_hint(p, m);
+    }
     if m.len() >= 512 * MIB {
         return single(p, tr("大文件").into(), m, "先核对文件用途");
     }
@@ -140,7 +167,13 @@ fn bucket(
                 continue;
             };
             let path = e.path();
-            if !regular(&m) || rules.blocked(&path) {
+            if !regular(&m)
+                || (if matches!(b.filter, Filter::Thumbnail) && m.is_file() {
+                    rules.excluded(&path)
+                } else {
+                    rules.blocked(&path)
+                })
+            {
                 stats.skipped += 1;
                 continue;
             }
@@ -272,6 +305,9 @@ pub(super) fn applications(
             }
         }
     }
+    if !drive::application_overview(rules, stop, &mut stats, &mut budget, emit) {
+        return Ok(());
+    }
     if !stop.load(Ordering::Relaxed) {
         emit(Event::Done(stats));
     }
@@ -314,7 +350,7 @@ pub(super) fn digest(
         .then(|| hasher.finalize())
 }
 pub(super) fn protected_source(p: &Path) -> bool {
-    matches!(
+    chat_storage(p) || matches!(
         name(p).as_str(),
         "node_modules"
             | "target"
@@ -323,6 +359,11 @@ pub(super) fn protected_source(p: &Path) -> bool {
             | ".cargo"
             | ".rustup"
             | ".gradle"
+            | "obj"
+            | "cmakefiles"
+            | "jetbrains"
+            | ".nuget"
+            | ".dotnet"
             | "venv"
             | "backup"
             | "appdata"
@@ -333,6 +374,10 @@ pub(super) fn protected_source(p: &Path) -> bool {
         "pyproject.toml",
         "pyvenv.cfg",
         "package.json",
+        "CMakeLists.txt",
+        "CMakeCache.txt",
+        "build.gradle",
+        "build.gradle.kts",
         ".rustc_info.json",
         "CACHEDIR.TAG",
         "conda-meta",
@@ -414,7 +459,7 @@ pub(super) fn duplicates_at(
                     continue;
                 }
                 queue.push_back((p, depth + 1));
-            } else if meta.is_file() && meta.len() >= 32 * MIB {
+            } else if meta.is_file() && meta.len() >= 32 * MIB && !recovery_file(&p) {
                 let entries = sizes.entry(meta.len()).or_default();
                 if entries.len() >= 80 {
                     stats.limited = true;

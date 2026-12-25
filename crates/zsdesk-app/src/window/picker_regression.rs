@@ -44,6 +44,10 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
     unsafe{OleInitialize(None)}?;struct Apartment;impl Drop for Apartment{fn drop(&mut self){zsdesk_windows::flyout::release_thread_resources();unsafe{OleUninitialize();}}}let _apartment=Apartment;
     let first=root.join("目录 A");let second=root.join("目录 B");fs::create_dir_all(&first)?;fs::create_dir_all(&second)?;
     for folder in [&first,&second]{fs::write(folder.join("selected.txt"),b"picker fixture")?;fs::write(folder.join("second.txt"),b"picker fixture")?;fs::write(folder.join("excluded.bin"),b"filter fixture")?;fs::create_dir_all(folder.join("child"))?;}
+    let images = ["图 一.png", "图二.JPG", "图三.jpeg", "图四.bmp"];
+    for name in images { fs::write(first.join(name), b"picker fixture")?; }
+    let books = ["工作簿 一.xlsx","经费.XLSM","清单.xlsb","旧版.xls","数据.csv"];
+    for name in books { fs::write(first.join(name), b"file name filter fixture")?; }
     let profile=root.join("explorer-session.json");let mut saved=ExplorerSession::default();saved.tabs=vec![ExplorerTab::new(1,ShellLocation::Path(first.clone()))];saved.active_tab=0;saved.next_id=2;
     let before=serde_json::to_vec_pretty(&saved)?;fs::write(&profile,&before)?;
     let instance=HINSTANCE(unsafe{GetModuleHandleW(None)}?.0);let name=windows::core::w!("ZSDesk.Native.PickerRegression");
@@ -51,7 +55,11 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
     for (cancelled,multiple) in [(false,false),(false,true),(true,false)]{
         let(tx,rx)=std::sync::mpsc::channel();let result=Rc::new(RefCell::new(Outcome::Cancelled));
         let options=Options{owner:None,token:100+u64::from(cancelled)+u64::from(multiple)*2,title:"选择文件".into(),initial:ShellLocation::Path(first.clone()),multiple,kind:SelectionKind::Files,initial_name:String::new(),
-            types:vec![FileType{label:"文本文件 (*.txt)".into(),pattern:"*.txt".into()}],filter:0,events:tx};
+            types:vec![FileType{label:"文本文件 (*.txt)".into(),pattern:"*.txt".into()},
+                FileType{label:"图片文件 (*.png *.jpg *.jpeg *.bmp)".into(),
+                    pattern:crate::file_dialog_takeover::pattern("图片文件 (*.png *.jpg *.jpeg *.bmp)")},
+                FileType{label:"All Excel Files".into(),
+                    pattern:crate::file_dialog_takeover::pattern("All Excel Files (*.xlsx; *.xlsm; *.xlsb; *.xls; *.csv)")}],filter:0,events:tx};
         let mut state=WindowState::new(saved.clone(),profile.clone(),None,false);state.picker=Some(State::new(options,result.clone()));state.secondary_window=true;
         let slot=Box::new(RefCell::new(Some(state)));
         let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,name,windows::core::w!("Picker fixture"),WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
@@ -67,6 +75,36 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
             let view=unsafe{browser.current_view()}?.cast::<IFolderView2>()?;ensure!((unsafe{view.GetCurrentFolderFlags()}?&FWF_SINGLESEL.0 as u32!=0)==!multiple,"selection mode was lost");
             let key=crate::instance::property(&profile);ensure!(unsafe{GetPropW(window,PCWSTR(key.as_ptr()))}.0.is_null(),"picker registered as ordinary Explorer target");
             ensure!(state.layout.browser.bottom()<=state.client_size().1-state.picker_height(),"picker footer overlaps file view");
+        }
+        if !multiple && !cancelled {
+            {
+                let mut slot=fixture.slot.borrow_mut();
+                let state=slot.as_mut().unwrap();
+                let token=state.picker.as_ref().unwrap().options.token;
+                state.picker_native_reply(token,NativeReply::ExcelOptions as isize);
+                let original=state.picker.as_ref().unwrap().original;
+                ensure!(unsafe{IsWindowVisible(original)}.as_bool() && control_text(original).contains("Excel"),
+                    "Excel alternate Open action is not accessible");
+            }
+            let combo = fixture.slot.borrow().as_ref().unwrap().picker.as_ref().unwrap().filter;
+            for filter in [1usize, 2, 0] {
+                unsafe {
+                    SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(filter)), None);
+                    SendMessageW(window, WM_COMMAND, Some(WPARAM(FILTER | ((CBN_SELCHANGE as usize) << 16))),
+                        Some(LPARAM(combo.0 as isize)));
+                }
+                let end = Instant::now() + Duration::from_secs(5);
+                loop {
+                    pump(30);
+                    let slot = fixture.slot.borrow();
+                    let paths = slot.as_ref().unwrap().browser.as_ref().unwrap().item_paths_limit(64);
+                    let visible = |name: &str| paths.iter().any(|p| p.ends_with(name));
+                    if visible("child") && !visible("excluded.bin") && visible("selected.txt") == (filter == 0)
+                        && images.iter().all(|name| visible(name) == (filter == 1))
+                        && books.iter().all(|name| visible(name) == (filter == 2)) { break; }
+                    ensure!(Instant::now() < end, "switching file filter {filter} returned {paths:?}");
+                }
+            }
         }
         unsafe{fixture.slot.borrow_mut().as_mut().unwrap().new_tab(ShellLocation::Path(second.clone()));}ready(&fixture)?;
         {

@@ -102,6 +102,9 @@ impl State {
         }
         if self.grouped() {
             self.board.load(std::mem::take(&mut self.rows));
+            if self.mode == Mode::Smart && self.board.attachments_only() {
+                self.board.page = Page::Inspect;
+            }
             self.fit_rows(self.board.group_indices().len(), true);
             self.show_groups();
             return;

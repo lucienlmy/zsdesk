@@ -31,7 +31,8 @@ impl MouseGestures {
             let consume=msg.message==WM_KEYDOWN;self.cancel(hwnd);return consume;
         }
         if msg.message==WM_RBUTTONDOWN && self.drag.is_none() {
-            if msg.wParam.0 & 4 != 0 { return false; } // MK_SHIFT requests the extended Shell menu.
+            // Modified drags and extended menus belong to the Shell.
+            if msg.wParam.0 != 2 || unsafe{GetKeyState(VK_MENU.0 as i32)}<0 { return false; }
             let context=slot.try_borrow().ok().and_then(|slot|slot.as_ref().and_then(|state|{
                 let(view,source)=state.file_view_for_input(msg.hwnd)?;
                 (state.session.ui.mouse_gestures&&!text_input_window(msg.hwnd)
@@ -43,8 +44,7 @@ impl MouseGestures {
             // File rows own native left/right OLE drags. A gesture may only
             // capture blank space; consuming a row's right-down loses the
             // Shell's drag source and its Copy/Move/Link drop menu.
-            if zsdesk_windows::shell::menu::classify_view_menu_point(view,msg.hwnd,point)
-                !=zsdesk_windows::shell::menu::ViewMenuTarget::Background{return false;}
+            if !zsdesk_windows::shell::menu::gesture_background(view,msg.hwnd,point){return false;}
             let current=slot.try_borrow().ok().is_some_and(|slot|slot.as_ref().is_some_and(|state|
                 state.file_view_for_input(msg.hwnd)==Some((view,identity.source))&&state.identity_for_source(identity.source)==Some(identity)));
             if !current{return false;}

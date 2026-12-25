@@ -2,8 +2,8 @@
 101 ICON "resources\\zsdesk.ico"
 102 ICON "resources\\cleanup.ico"
 1 VERSIONINFO
-FILEVERSION 0,5,2,0
-PRODUCTVERSION 0,5,2,0
+FILEVERSION 0,5,3,0
+PRODUCTVERSION 0,5,3,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -13,8 +13,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "ZSdesk\0"
       VALUE "ProductName", "ZSdesk\0"
-      VALUE "FileVersion", "0.5.2\0"
-      VALUE "ProductVersion", "0.5.2\0"
+      VALUE "FileVersion", "0.5.3\0"
+      VALUE "ProductVersion", "0.5.3\0"
       VALUE "OriginalFilename", "ZSDesk.exe\0"
     END
   END

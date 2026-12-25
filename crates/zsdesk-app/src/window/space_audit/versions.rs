@@ -438,6 +438,7 @@ pub(super) fn groups(data: Groups, job: &mut Job<'_>) {
                 detail,
                 other,
                 action,
+                ..Default::default()
             };
             let kind = format!("{} {id:02}", tr(if is_dir { "版本目录" } else { "版本组" }));
             let item = if is_dir {

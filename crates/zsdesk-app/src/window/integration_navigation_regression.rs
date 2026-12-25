@@ -1,5 +1,7 @@
 //! Side-button navigation and Listary's read-only folder contract on an unswitched desktop.
 use super::*;
+#[path="network_navigation_regression.rs"]
+mod network_navigation;
 use anyhow::ensure;
 use std::{ffi::c_void, fs, path::Path, ptr, thread, time::{Duration, Instant}};
 use windows::Win32::System::SystemServices::{APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD};

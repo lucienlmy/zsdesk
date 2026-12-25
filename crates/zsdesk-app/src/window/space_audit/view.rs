@@ -362,6 +362,8 @@ impl State {
         let main = page == Page::Select;
         let inspect = page == Page::Inspect;
         let groups = main || inspect;
+        let monthly = inspect && self.mode == Mode::Smart && b.attachments_only();
+        let tabs = groups && !monthly;
         let done = page == Page::Done;
         let working = page == Page::Working;
         let scanning = self.job.is_some() && !self.batch;
@@ -375,7 +377,7 @@ impl State {
         let selectable = files && !self.reviewing && self.has_actions() && !busy;
         let volume = self.volume_mode();
         let show_groups = groups && (!main || b.has_page_items());
-        let group_note = main && !self.result_message.is_empty();
+        let group_note = (main || monthly) && !self.result_message.is_empty();
         let cmd = |control: HWND, show: bool, x: i32, y: i32, cx: i32, cy: i32| unsafe {
             if show || control == self.location || control == self.other {
                 let _ = SetWindowPos(
@@ -399,7 +401,7 @@ impl State {
         for (i, button) in b.filters.iter().enumerate() {
             cmd(
                 *button,
-                groups,
+                tabs,
                 m + (i as i32) * (slot + s(6)),
                 tabs_y,
                 slot,
@@ -447,7 +449,7 @@ impl State {
         );
         cmd(
             self.retry,
-            main || done || legacy,
+            main || monthly || done || legacy,
             right - s(104),
             top,
             s(104),
@@ -457,7 +459,7 @@ impl State {
             self.subhead,
             groups || files || working || done,
             m,
-            top + row + if groups { s(44) } else { 0 },
+            top + row + if tabs { s(44) } else { 0 },
             inner,
             s(24),
         );
@@ -504,7 +506,7 @@ impl State {
             bh,
         );
         cmd(self.start, overview, right - s(120), foot, s(120), bh);
-        let list_top = top + row + if groups { s(74) } else { s(38) };
+        let list_top = top + row + if tabs { s(74) } else { s(38) };
         let list_end = foot - s(if group_note { 38 } else { 14 });
         cmd(
             b.list,

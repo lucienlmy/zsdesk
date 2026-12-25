@@ -527,6 +527,25 @@ impl ExplorerBrowserHost {
         Ok((paths,revision))
     }
 
+    /// RemoveAll is asynchronous. A view can still count old rows after
+    /// their item IDs and selection properties have already been detached.
+    /// Only the bounded clear wait may retry these transient failures.
+    pub fn search_clear_snapshot(&self,check_selection:bool)->Result<(Vec<PathBuf>,Vec<PathBuf>,u64)>{
+        let snapshot=if check_selection{
+            self.search_items_snapshot()
+        }else{
+            let view:IFolderView2=unsafe{self.current_view()}?.cast()?;
+            materialized_item_count(&view).and_then(|count|{
+                if count==0{Ok((Vec::new(),Vec::new(),self.selection_revision.get()))}
+                else{Err(search_pending())}
+            })
+        };
+        snapshot.map_err(|error|match error.code().0 as u32{
+            0x80004005|0x80070057|0x80040F01=>search_pending(),
+            _=>error,
+        })
+    }
+
     /// Snapshot current materialized rows and their actual PIDL selection state.
     /// Used while RemoveAll notifications are still draining; a cached selected
     /// IShellItemArray alone does not prove that those rows still exist.
@@ -756,6 +775,12 @@ impl ExplorerBrowserHost {
         }
     }
     pub fn panes(&self) -> Panes { self.panes.get() }
+
+    /// A failed BrowseToObject can both return an HRESULT and post a later
+    /// notification. Do not apply that notification to a subsequent browse.
+    pub fn accepts_navigation_failure(&self, token: isize) -> bool {
+        token == 0 || token == self.theme_generation.get() as isize
+    }
     /// Applies the current palette when a native renderer is created or reused.
     /// The Shell keeps ownership of row rendering, selection and accessibility.
     pub fn set_content_background(&self,dark:bool,colorref:u32){
@@ -1088,6 +1113,12 @@ impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
         let logical = if self.results_active.get() { self.results_location.borrow().clone() } else { None };
         if let Some(location) = logical.or_else(|| unsafe { location_from_pidl(pidl_folder) }) {
             post_location(self.hwnd, self.source, WM_SHELL_NAVIGATED, location);
+        } else if generation == self.theme_generation.get() {
+            // An unresolvable provider PIDL must still settle the outstanding
+            // navigation. Otherwise every later click waits for a lost event.
+            self.navigation_pending.set(false);
+            let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_SHELL_NAVIGATION_FAILED,
+                WPARAM(self.source), LPARAM(generation as isize)) };
         }
         Ok(())
     }
@@ -1099,7 +1130,8 @@ impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
         self.results_active.set(false);
         self.navigation_pending.set(false);
         self.theme_generation.set(self.theme_generation.get().wrapping_add(1));
-        let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_SHELL_NAVIGATION_FAILED, WPARAM(self.source), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_SHELL_NAVIGATION_FAILED,
+            WPARAM(self.source), LPARAM(self.theme_generation.get() as isize)) };
         Ok(())
     }
 }

@@ -27,6 +27,8 @@ const CLASS_NAME: PCWSTR = windows::core::w!("ZSDesk.QuickPreview");
 const RECOLOR_IMAGE:u32=WM_APP+55;
 #[path="image_decode.rs"]
 mod image_decode;
+#[path="details_panel.rs"]
+mod details_panel;
 #[path="pdf_preview.rs"]
 mod pdf_preview;
 use image_decode::ImagePreview;
@@ -45,7 +47,7 @@ impl QuickPreview {
     pub(super) fn take_activation(&self) -> Option<PathBuf> { self.state.activation.take() }
     pub(super) fn window(&self)->HWND{self.state.hwnd.get()}
     pub(super) fn status(&self)->(String,String){
-        let kind=match &*self.state.content.borrow(){Content::Empty=>"information",Content::Handler(preview)=>if preview.rendered.is_some(){"wps"}else{"system"},Content::Text(_)=>"text",Content::Folder(_)=>"folder",Content::Image(_)=>"image",Content::Pdf(_)=>"pdf",Content::Media(_)=>"media"};
+        let kind=match &*self.state.content.borrow(){Content::Details(_)=>"details",Content::Empty=>"information",Content::Handler(preview)=>if preview.rendered.is_some(){"wps"}else{"system"},Content::Text(_)=>"text",Content::Folder(_)=>"folder",Content::Image(_)=>"image",Content::Pdf(_)=>"pdf",Content::Media(_)=>"media"};
         (kind.into(),self.state.notice.borrow().clone())
     }
     pub(super) fn open(owner: HWND, path: &Path) -> Result<Self> {
@@ -113,6 +115,21 @@ impl QuickPreview {
         }
     }
     pub(super) fn set_dark(&self,dark:bool){if self.state.requested_dark.replace(dark)!=dark{self.state.refresh_theme();}}
+    pub(super) fn update_details(&mut self, path: &Path, multiple:Option<(usize,Option<u64>)>) {
+        let state = &self.state;
+        let _dpi = PreviewDpiScope::for_window(state.hwnd.get());
+        state.release_content();
+        *state.path.borrow_mut() = path.to_path_buf();
+        *state.notice.borrow_mut() = zsdesk_core::i18n::text("正在读取详细信息…").into();
+        state.paint_pending();
+        let panel = details_panel::Panel::load(path, state.colors.get().background, multiple);
+        if !self.is_open() || *state.path.borrow() != path { return; }
+        state.notice.borrow_mut().clear();
+        let _ = unsafe { SetWindowTextW(state.hwnd.get(), PCWSTR(wide(&panel.title).as_ptr())) };
+        state.content.replace(Content::Details(panel));
+        state.layout_content();
+        state.invalidate();
+    }
     pub(super) fn update(&mut self, path: &Path) -> Result<()> {
         let _dpi=PreviewDpiScope::for_window(self.state.hwnd.get());
         if path.as_os_str().is_empty(){self.state.release_content();self.state.path.borrow_mut().clear();self.state.summary.borrow_mut().clear();*self.state.notice.borrow_mut()=zsdesk_core::i18n::text("选择文件以显示预览").into();self.state.invalidate();return Ok(());}
@@ -265,6 +282,7 @@ impl QuickPreview {
     pub(super) fn snapshot(&self) -> PreviewSnapshot {
         let (kind, bytes, child) = match &*self.state.content.borrow() {
             Content::Empty => ("information", 0, None),
+            Content::Details(_) => ("details", 0, None),
             Content::Handler(_) => ("system", 0, None),
             Content::Text(text) => ("text", 0, Some(text.0)),
             Content::Folder(list) => ("folder", 0, Some(list.0)),
@@ -331,7 +349,7 @@ impl Drop for PreviewDpiScope {
     fn drop(&mut self) { if !self.0.0.is_null() { unsafe { SetThreadDpiAwarenessContext(self.0); } } }
 }
 
-enum Content { Empty, Handler(SystemPreview), Text(TextPreview), Folder(TextPreview), Image(ImagePreview),Pdf(pdf_preview::Page),Media(Rc<MediaPreview>) }
+enum Content { Empty, Details(details_panel::Panel), Handler(SystemPreview), Text(TextPreview), Folder(TextPreview), Image(ImagePreview),Pdf(pdf_preview::Page),Media(Rc<MediaPreview>) }
 struct TextPreview(HWND);
 impl Drop for TextPreview {
     fn drop(&mut self) { if unsafe { IsWindow(Some(self.0)) }.as_bool() { let _ = unsafe { DestroyWindow(self.0) }; } }
@@ -419,6 +437,10 @@ impl PreviewState {
     fn layout_content(&self) {
         if self.hwnd.get().0.is_null()||self.laying_out.replace(true){return;}
         struct Layout<'a>(&'a Cell<bool>);impl Drop for Layout<'_>{fn drop(&mut self){self.0.set(false);}}let _layout=Layout(&self.laying_out);
+        if let Content::Details(panel) = &*self.content.borrow() {
+            panel.layout(self);
+            return;
+        }
         let rect = self.content_rect();
         let _dpi = PreviewDpiScope::for_window(self.hwnd.get());
         let handler = self.handler();
@@ -476,6 +498,12 @@ impl PreviewState {
         let _ = unsafe { GetClientRect(hwnd, &mut client) };
         unsafe { FillRect(dc, &client, self.brush.get()); SetBkMode(dc, TRANSPARENT); SetTextColor(dc, COLORREF(self.colors.get().text)); }
         let old_font = if !self.font.get().0.is_null() { Some(unsafe { SelectObject(dc, self.font.get().into()) }) } else { None };
+        if let Content::Details(panel) = &*self.content.borrow() {
+            panel.paint(self,dc,client);
+            if let Some(font) = old_font { unsafe { SelectObject(dc, font); } }
+            let _ = unsafe { EndPaint(hwnd, &paint) };
+            return;
+        }
         let mut header = RECT { left: self.s(12), top: self.s(10), right: client.right - self.s(12), bottom: self.s(42) };
         draw_text(dc, &self.summary.borrow(), &mut header, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         if let Some(dates)=self.dates.borrow().as_ref() {
@@ -536,6 +564,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     if raw.is_null() { return unsafe { DefWindowProcW(hwnd, message, wp, lp) }; }
     unsafe { Rc::increment_strong_count(raw); }
     let state = unsafe { Rc::from_raw(raw) };
+    if matches!(message, WM_VSCROLL | WM_MOUSEWHEEL | WM_KEYDOWN) {
+        if let Content::Details(panel) = &*state.content.borrow() {
+            if panel.scroll(&state, message, wp) { return LRESULT(0); }
+        }
+    }
     match message {
         WM_LBUTTONDBLCLK if state.embedded && matches!(&*state.content.borrow(), Content::Folder(_)) => {
             state.activation.replace(Some(state.path.borrow().clone()));

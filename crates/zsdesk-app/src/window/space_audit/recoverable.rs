@@ -13,6 +13,7 @@ use windows::Win32::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KindOfUnit {
     Rust,
+    JetBrains,
     Npm,
     Pip,
 }
@@ -20,12 +21,13 @@ impl KindOfUnit {
     fn title(self) -> &'static str {
         match self {
             Self::Rust => "旧 Rust 构建缓存",
+            Self::JetBrains => "JetBrains 旧版本缓存",
             Self::Npm => "npm 包内容缓存",
             Self::Pip => "pip 下载缓存",
         }
     }
     fn days(self) -> u64 {
-        if self == Self::Rust {
+        if matches!(self, Self::Rust | Self::JetBrains) {
             30
         } else {
             1
@@ -33,6 +35,7 @@ impl KindOfUnit {
     }
     fn owners(self) -> &'static [&'static str] {
         match self {
+            Self::JetBrains => jetbrains::OWNERS,
             Self::Rust => &[
                 "rustc.",
                 "cargo.",
@@ -78,6 +81,7 @@ fn shape(kind: KindOfUnit, rel: &Path, folder: bool) -> bool {
         .collect();
     let b: Vec<_> = bits.iter().map(String::as_str).collect();
     match kind {
+        KindOfUnit::JetBrains => jetbrains::cache_entry(rel, folder),
         KindOfUnit::Npm => match b.as_slice() {
             ["tmp"] => folder,
             ["content-v2"] | ["content-v2", "sha512"] | ["index-v5"] => folder,
@@ -240,6 +244,12 @@ fn defined(kind: KindOfUnit, dir: &Path, disk: &Disk) -> bool {
     let here = key(dir);
     let base = root.join("codex操作目录/cache");
     match kind {
+        KindOfUnit::JetBrains => local.is_some_and(|base| {
+            dir.parent()
+                .and_then(Path::parent)
+                .is_some_and(|p| key(p) == key(&base.join("JetBrains")))
+                && matches!(name(dir).as_str(), "caches" | "index")
+        }),
         KindOfUnit::Rust => {
             let Some(parent) = dir.parent() else {
                 return false;
@@ -328,6 +338,12 @@ fn inspect(
         "不是可独立回收的缓存位置"
     );
     ensure!(!unavailable(kind, live), "工具正在运行或无法确认");
+    if kind == KindOfUnit::JetBrains {
+        ensure!(
+            rules.user_caches && jetbrains::still_old(dir, rules),
+            "没有核实同一产品的更新版本"
+        );
+    }
     if kind == KindOfUnit::Rust
         && dir
             .join("examples")
@@ -389,6 +405,8 @@ fn inspect(
                 regular(&md)
                     && rel.components().count() <= 30
                     && !rules.blocked(&p)
+                    && !chat_storage(&p)
+                    && !files::recovery_file(&p)
                     && !guarded(&p, rules)
                     && (if kind == KindOfUnit::Npm {
                         shape(kind, &Path::new("content-v2").join(rel), md.is_dir())
@@ -475,6 +493,8 @@ pub(super) fn collect(
         for p in ["debug", "release"] {
             paths.push((KindOfUnit::Rust, base.join(p)));
         }
+    } else if row.kind == tr("JetBrains 旧版本缓存") {
+        paths.push((KindOfUnit::JetBrains, base.clone()));
     } else if name(base) == "_cacache" {
         paths.push((KindOfUnit::Npm, base.join("content-v2")));
     } else if name(base) == "http-v2" || name(base) == "http" {
@@ -506,7 +526,9 @@ pub(super) fn collect(
         }
         row.bytes -= unit.bytes;
         row.count -= unit.files;
-        let explanation = if kind == KindOfUnit::Rust {
+        let explanation = if kind == KindOfUnit::JetBrains {
+            "仅回收同一产品旧版本的缓存或索引。再次启动旧版本需要重新索引。"
+        } else if kind == KindOfUnit::Rust {
             "只处理已核实的完整构建配置。下次编译需要重建。"
         } else {
             "只处理校验通过的下载内容，不动项目依赖。离线安装可能失败，下次需要重新下载。"
@@ -527,6 +549,7 @@ pub(super) fn collect(
                 detail,
                 other: None,
                 action: Some(review::unit(unit)),
+                ..Default::default()
             }),
         });
     }

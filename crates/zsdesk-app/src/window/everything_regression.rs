@@ -245,6 +245,93 @@ fn exercise(output: &Path, fixture: &Path, query: &str) -> Result<Value> {
         "materialization":materialization}))
 }
 
+#[test]
+#[ignore="Native ResultsFolder with a fixture-only index on a private desktop"]
+fn native_search_header_reorders_all_pages_and_visible_rows()->Result<()>{
+    use windows::{core::Interface,Win32::{System::Com::CoTaskMemFree,
+        UI::Shell::{IFolderView2,IShellItemArray,SIGDN_FILESYSPATH,SVGIO_ALLVIEW,SVGIO_FLAG_VIEWORDER,_SVGIO}}};
+    let output=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("isolated output")?)
+        .join(format!("sort-{}",std::process::id()));
+    let name=wide(&format!("ZSDesk.SearchOrder.{}",std::process::id()));
+    let desktop=unsafe{CreateDesktopW(name.as_ptr(),ptr::null(),ptr::null(),0,0x000f00ff,ptr::null())};
+    ensure!(!desktop.is_null(),"private desktop creation failed");
+    let handle=desktop as usize;
+    let result=thread::spawn(move||->Result<()>{
+        ensure!(unsafe{SetThreadDesktop(handle as *mut c_void)}!=0);
+        unsafe{OleInitialize(None)?;}let _apartment=Apartment;
+        let folder=output.join("files");fs::create_dir_all(&folder)?;
+        let count=super::search_panel::SEARCH_PAGE_SIZE as usize+5;
+        for index in 0..count{
+            let file=fs::File::create(folder.join(format!("zsorder{index:03}.txt")))?;
+            file.set_len(((index*37%count)+1) as u64*1024)?;
+            file.set_modified(std::time::UNIX_EPOCH+Duration::from_secs(1_700_000_000+index as u64*120))?;
+        }
+        let runner=create_runner(&output,&folder)?;
+        {
+            let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+            state.session.ui.search_applications=false;
+            state.session.ui.search_backend=zsdesk_core::model::explorer::SearchBackendPreference::DirectoryScan;
+            state.fast_search=Some(crate::fast_search::FastSearch::new_with_roots_and_window_for_test(
+                output.join("fixture.zsi"),vec![folder.clone()],runner.hwnd,WM_FAST_SEARCH)?);
+        }
+        send(runner.hwnd,WM_ACTION,Command::FocusSearch.id() as usize,LPARAM(0));
+        pump(40);
+        submit(&runner,"zsorder")?;
+        let check=|sort:SearchSort,offset:usize|->Result<()>{
+            let deadline=Instant::now()+Duration::from_secs(20);
+            let n=(count-offset).min(super::search_panel::SEARCH_PAGE_SIZE as usize);
+            loop{
+                pump(40);
+                let slot=runner.slot.borrow();let state=slot.as_ref().unwrap();
+                let controls=state.search_controls();
+                ensure!(controls.error.is_none(),"search error: {:?}",controls.error);
+                ensure!(state.fast_generation!=0 || !controls.busy,"search stopped: {controls:?}, status={:?}",state.status);
+                ensure!(Instant::now()<deadline,"timeout: {controls:?}, expected {sort:?}, offset {offset}, generation={} events={} clearing={:?}",state.fast_generation,state.fast_events.len(),state.fast_clearing);
+                if controls.busy || controls.sort!=sort || controls.total!=count as u64 || controls.shown!=n
+                    || controls.offset as usize!=offset || !state.fast_events.is_empty(){continue;}
+                let view=unsafe{state.browser.as_ref().unwrap().current_view()}?.cast::<IFolderView2>()?;
+                let items:IShellItemArray=unsafe{view.Items(_SVGIO(SVGIO_ALLVIEW.0|SVGIO_FLAG_VIEWORDER.0))}?;
+                if unsafe{items.GetCount()}? as usize!=n{continue;}
+                let mut actual=Vec::new();
+                for i in 0..n{
+                    let item=unsafe{items.GetItemAt(i as u32)}?;
+                    let raw=unsafe{item.GetDisplayName(SIGDN_FILESYSPATH)}?;
+                    let path=unsafe{raw.to_string()};unsafe{CoTaskMemFree(Some(raw.0.cast()));}
+                    let path=PathBuf::from(path?);
+                    actual.push(match sort{
+                        SearchSort::SizeAsc|SearchSort::SizeDesc=>(fs::metadata(path)?.len()/1024)as usize-1,
+                        _=>path.file_stem().unwrap().to_str().unwrap()[7..].parse::<usize>()?,
+                    });
+                }
+                let ascending=matches!(sort,SearchSort::NameAsc|SearchSort::SizeAsc|SearchSort::ModifiedAsc);
+                let expected=(offset..offset+n).map(|i|if ascending{i}else{count-i-1}).collect::<Vec<_>>();
+                if actual==expected{return Ok(());}
+                ensure!(deadline.saturating_duration_since(Instant::now())>Duration::from_secs(16),
+                    "wrong visible {sort:?} order: {actual:?}");
+            }
+        };
+        check(SearchSort::NameAsc,0)?;
+        {
+            let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+            state.search_controls_mut().offset=super::search_panel::SEARCH_PAGE_SIZE;
+            state.start_fast_search("zsorder");
+        }
+        check(SearchSort::NameAsc,count-5)?;
+        for (column,asc,sort) in [(Column::Size,true,SearchSort::SizeAsc),(Column::Size,false,SearchSort::SizeDesc),
+            (Column::Modified,false,SearchSort::ModifiedDesc),(Column::Modified,true,SearchSort::ModifiedAsc),
+            (Column::Name,false,SearchSort::NameDesc)]{
+            let generation=runner.slot.borrow().as_ref().unwrap().fast_generation;
+            runner.slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().set_sort(column,asc)?;
+            post(runner.hwnd,WM_FAST_SEARCH,0,0);
+            check(sort,0)?;
+            pump(100);
+            ensure!(runner.slot.borrow().as_ref().unwrap().fast_generation==generation+1,"duplicate sort query");
+        }
+        Ok(())
+    }).join().map_err(|_|anyhow::anyhow!("search ordering test panicked")).and_then(|r|r);
+    ensure!(unsafe{CloseDesktop(desktop)}!=0,"private desktop retained");result
+}
+
 fn materialization_benchmark(output:&Path)->Result<Value>{
     unsafe{OleInitialize(None)?;}let _apartment=Apartment;
     let folder=output.join("fixtures");fs::create_dir_all(&folder)?;

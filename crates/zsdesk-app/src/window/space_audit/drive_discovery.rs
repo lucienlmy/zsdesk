@@ -8,7 +8,7 @@ pub(super) fn roots(scope: &Path, rules: &Rules, example: bool) -> (Vec<PathBuf>
     let mut normal = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |p: PathBuf, hint: Option<Kind>, files: bool| {
-        if !eligible_root(scope, &p, rules) {
+        if !eligible_root(scope, &p, rules) || p.ancestors().any(chat_storage) {
             return;
         }
         if files
@@ -57,7 +57,7 @@ pub(super) fn roots(scope: &Path, rules: &Rules, example: bool) -> (Vec<PathBuf>
         add(p, None, true);
     }
     if rules.user_caches {
-        for (p, h) in known_roots() {
+        for (p, h) in known_roots(Some(scope), rules) {
             add(p, h, false);
         }
     }
@@ -173,41 +173,89 @@ pub(super) fn system(
                 action: None,
                 other: None,
                 detail: format!("本盘已有 {n} 项。请在 Windows 回收站单独核对，清空后不可撤销。"),
+                ..Default::default()
             }),
         })) {
             return false;
         }
     }
+    system_files(d, env_path("SystemRoot"), rules, stop, stats, emit)
+}
+
+pub(super) fn system_files(
+    d: &Disk,
+    windows: Option<PathBuf>,
+    rules: &Rules,
+    stop: &AtomicBool,
+    stats: &mut Stats,
+    emit: &mut impl FnMut(Event) -> bool,
+) -> bool {
+    if stop.load(Ordering::Acquire) {
+        return false;
+    }
     if d.system {
-        if let Some(dir) = env::var_os("SystemRoot").map(PathBuf::from).filter(|p| {
-            inside(&d.root, p)
+        // The system determines eligibility and size. Do not enumerate old profiles
+        // or infer redundant drivers from names in DriverStore.
+        let old = d.root.join("Windows.old");
+        if !rules.excluded(&old) && !blocked(&old, rules) && plain_dir(&old) && !held(&old) {
+            if !emit(Event::Hit(Item {
+                path: old.clone(), sample: old, bytes: 0, count: 1, days: 0,
+                kind: "Windows.old 以前的 Windows 安装".into(),
+                advice: "清理后无法回退系统",
+                review: Some(Review {
+                    inspection: Inspection::Windows,
+                    detail: "请先核对旧系统中的文件。打开磁盘清理后选“清理系统文件”，删除旧安装后无法回退。".into(),
+                    ..Default::default()
+                }),
+            })) { return false; }
+        }
+        if let Some(dir) = windows.filter(|p| {
+            p.parent().is_some_and(|parent| key(parent) == key(&d.root))
                 && name(p) == "windows"
                 && plain_dir(p)
                 && !held(p)
                 && !guarded(p, rules)
-                && !rules.exclude.iter().any(|e| key(p).starts_with(e))
+                && !rules.excluded(p)
         }) {
             let mut budget = 40000;
-            for (path, kind, depth, ext) in [
-                ("System32/spool/PRINTERS", "打印临时文件", 0, "tmp"),
-                ("SoftwareDistribution/Download", "Windows 更新下载", 4, ""),
-                ("Temp", "Windows 临时文件", 0, "tmp"),
-                ("Minidump", "系统崩溃转储", 0, "dmp"),
-            ] {
-                let root = dir.join(path);
+            let mut folders = vec![
+                (dir.join("System32/spool/PRINTERS"), "打印临时文件", 0, "tmp"),
+                (dir.join("SoftwareDistribution/Download"), "Windows 更新下载", 6, ""),
+                (dir.join("Temp"), "Windows 临时文件", 0, "tmp"),
+                (dir.join("Minidump"), "系统崩溃转储", 0, "dmp"),
+                (dir.join("ServiceProfiles/NetworkService/AppData/Local/Microsoft/Windows/DeliveryOptimization/Cache"), "Windows 传递优化", 5, ""),
+            ];
+            let data = d.root.join("ProgramData/Microsoft/Windows");
+            folders.push((
+                data.join("DeliveryOptimization/Cache"),
+                "Windows 传递优化",
+                5,
+                "",
+            ));
+            let local = dirs::data_local_dir().filter(|p| rules.user_caches && inside(&d.root, p));
+            for base in std::iter::once(data).chain(local.map(|p| p.join("Microsoft/Windows"))) {
+                for name in ["ReportArchive", "ReportQueue", "Temp"] {
+                    folders.push((base.join("WER").join(name), "Windows 错误报告", 4, ""));
+                }
+            }
+            for (root, kind, depth, ext) in folders {
+                let root: PathBuf = root.components().collect();
                 if stop.load(Ordering::Relaxed) {
                     return false;
                 }
-                if !root.strip_prefix(&dir).is_ok_and(|p| {
-                    let mut f = dir.clone();
-                    p.components().all(|c| {
-                        f.push(c);
-                        plain_dir(&f)
-                            && !held(&f)
-                            && !blocked(&f, rules)
-                            && !rules.exclude.iter().any(|x| key(&f).starts_with(x))
+                if !inside(&d.root, &root)
+                    || !root.strip_prefix(&d.root).is_ok_and(|p| {
+                        let mut f = d.root.clone();
+                        p.components().all(|c| {
+                            f.push(c);
+                            (key(&f) == key(&dir) || !rules.blocked(&f))
+                                && plain_dir(&f)
+                                && !held(&f)
+                                && !blocked(&f, rules)
+                                && !rules.excluded(&f)
+                        })
                     })
-                }) {
+                {
                     continue;
                 }
                 let mut todo = vec![(root.clone(), 0)];
@@ -228,6 +276,9 @@ pub(super) fn system(
                         continue;
                     };
                     for entry in entries.flatten() {
+                        if stop.load(Ordering::Relaxed) {
+                            return false;
+                        }
                         if budget == 0 {
                             stats.limited = true;
                             break;
@@ -264,12 +315,51 @@ pub(super) fn system(
                     }
                 }
                 if let Some(sample) = sample {
-                    if !emit(Event::Hit(Item{path:root,kind:kind.into(),count,days:latest,bytes,sample,advice:"仅查看，系统维护",review:Some(Review{action:None,other:None,detail:format!("{count} 个文件，最近写入 {latest} 天前。交由系统处理，不自动删除。")})})){return false;}
+                    if !emit(Event::Hit(Item {
+                        path: root, kind: kind.into(), count, days: latest, bytes, sample,
+                        advice: "仅查看，系统维护",
+                        review: Some(Review {
+                            inspection: if ext.is_empty() { Inspection::Windows } else { Inspection::Ordinary },
+                            detail: format!("{count} 个文件，最近写入 {latest} 天前。仅统计占用，可清理量由 Windows 评估。"),
+                            ..Default::default()
+                        }),
+                    })) { return false; }
                 }
             }
         }
     }
     true
+}
+fn build_rule(row: &Item) -> Option<Rule> {
+    let (kind, label, owners, depth) = if row.kind == tr(".NET 中间构建文件") {
+        (
+            Filter::DotNet,
+            ".NET 旧构建缓存",
+            &[
+                "dotnet", "devenv", "msbuild", "rider", "csc.", "vbc.", "vstest",
+            ][..],
+            2,
+        )
+    } else if row.kind == tr("CMake 构建缓存") {
+        (
+            Filter::CMake,
+            "CMake 旧配置日志",
+            &[
+                "cmake", "ctest", "ninja", "msbuild", "devenv", "clion", "make.", "nmake.",
+            ][..],
+            0,
+        )
+    } else {
+        return None;
+    };
+    Some(Rule {
+        extended: false,
+        root: row.path.clone(),
+        kind,
+        label,
+        owners,
+        depth,
+    })
 }
 pub(super) fn development(
     disk: &Disk,
@@ -362,10 +452,41 @@ pub(super) fn development(
                     "{} 个文件 · 最近写入 {} 天前 · {}",
                     row.count, row.days, note
                 ),
+                ..Default::default()
             });
             for extra in recoverable::collect(&mut row, scope, disk, rules, stop, live.as_ref()) {
                 if !emit(Event::Hit(extra)) {
                     return Ok(());
+                }
+            }
+            if let Some(spec) = build_rule(&row) {
+                if let Some(mut extra) = inventory(
+                    &spec,
+                    scope,
+                    disk,
+                    rules,
+                    live.as_ref(),
+                    stop,
+                    stats,
+                    &mut budget,
+                )
+                .filter(|x| {
+                    x.review.as_ref().is_some_and(|r| r.action.is_some())
+                        && x.bytes <= row.bytes
+                        && x.count <= row.count
+                }) {
+                    // Keep only the remaining build tree in the protected total.
+                    extra.path = extra.sample.clone();
+                    row.bytes -= extra.bytes;
+                    row.count -= extra.count;
+                    row.sample = row.path.clone();
+                    row.review = Some(skipped_detail(format!(
+                        "另有 {} 个构建文件受保护。",
+                        row.count
+                    )));
+                    if !emit(Event::Hit(extra)) {
+                        return Ok(());
+                    }
                 }
             }
             if row.bytes > 0 && candidate.path.starts_with(&disk.root) && !emit(Event::Hit(row)) {

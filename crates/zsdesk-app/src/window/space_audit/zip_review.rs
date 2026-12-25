@@ -397,6 +397,7 @@ pub(super) fn inspect(
             detail,
             other: check.sample,
             action,
+            ..Default::default()
         },
     )
 }

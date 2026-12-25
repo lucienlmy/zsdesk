@@ -10,6 +10,7 @@ static DIALOG_BUSY:AtomicBool=AtomicBool::new(false);
 pub(crate) fn has_active_dialog()->bool{DIALOG_BUSY.load(Ordering::Acquire)}
 mod watcher;
 mod capabilities;
+mod excel;
 #[cfg(test)]#[path="file_dialog_takeover/native_tests.rs"]mod native_tests;
 fn trace(message:impl AsRef<str>){
     if let Some(path)=std::env::var_os("ZSDESK_DIALOG_TRACE"){
@@ -74,7 +75,7 @@ fn parts(dialog:HWND)->Parts{
 }
 fn open_label(value:&str)->bool{let value=control_label(value);
     if value.contains("文件夹")||value.contains("folder"){return false;}
-    value.starts_with("打开")||value.starts_with("open")||value.starts_with("选择文件")||value.starts_with("select file")}
+    excel::ordinary_open(&value)||value.starts_with("打开")||value.starts_with("open")||value.starts_with("选择文件")||value.starts_with("select file")}
 fn selection_kind(accept:&str,file_controls:bool,folder_field:bool)->Option<SelectionKind>{
     let accept=control_label(accept);
     if accept.is_empty()||accept.starts_with("保存")||accept.starts_with("另存")||accept.starts_with("save")
@@ -152,17 +153,48 @@ fn initial_location(value:&str)->Option<ShellLocation>{
         "主文件夹"|"home"=>Some(ShellLocation::Shell{pidl:None,parsing_name:"shell:HomeFolder".into(),title:zsdesk_core::i18n::text("主文件夹").into()}),
         _=>known_folder_path(value).map(ShellLocation::Path)}
 }
-fn pattern(label:&str)->String{
-    let value=label.replace('（',"(").replace('）',")");
-    value.split('(').skip(1).filter_map(|part|part.split(')').next()).filter(|part|part.contains('*')||part.contains('?'))
-        .last().filter(|part|part.len()<=512).map(str::trim).unwrap_or("*").to_string()
+pub(crate) fn pattern(label: &str) -> String {
+    // A caller's visible label can separate masks with spaces even when
+    // its COMDLG_FILTERSPEC uses semicolons. Preserve spaces in file names.
+    let value = label.replace('（', "(").replace('）', ")");
+    let masks = value.split('(').skip(1).filter_map(|part| part.split_once(')'))
+        .map(|(part, _)| part.trim()).filter(|part| part.contains(['*', '?']))
+        .last().or_else(|| value.trim().starts_with(['*', '?']).then_some(value.trim()));
+    let Some(masks) = masks.filter(|s| s.len() <= 4096) else { return "*".into(); };
+    let mut result = Vec::new();
+    for field in masks.split([';', '；', ',', '，', '、']) {
+        let mut start = 0;
+        for (i, ch) in field.char_indices() {
+            if matches!(ch, '*' | '?') && field[..i].ends_with(char::is_whitespace)
+                && field[start..i].contains(['*', '?']) {
+                result.push(field[start..i].trim());
+                start = i;
+            }
+        }
+        let last = field[start..].trim();
+        if !last.is_empty() { result.push(last); }
+    }
+    if result.is_empty() { "*".into() } else { result.join(";") }
 }
-fn types(window:HWND)->(Vec<FileType>,usize){
-    let count=send(window,CB_GETCOUNT,0,0).filter(|count|*count<=64).unwrap_or(0);let mut result=Vec::new();
-    for index in 0..count{let Some(len)=send(window,CB_GETLBTEXTLEN,index,0).filter(|len|*len<4096)else{continue;};let mut value=vec![0u16;len+1];
-        if send(window,CB_GETLBTEXT,index,value.as_mut_ptr()as isize).is_none(){continue;}let label=String::from_utf16_lossy(&value[..len]);result.push(FileType{pattern:pattern(&label),label});}
-    if result.is_empty(){result.push(FileType{label:"所有文件 (*.*)".into(),pattern:"*".into()});}
-    let index=send(window,CB_GETCURSEL,0,0).unwrap_or(0).min(result.len()-1);(result,index)
+fn types(window: HWND, excel: bool) -> Option<(Vec<FileType>, usize)> {
+    if window.is_invalid() {
+        return Some((vec![FileType{label:"所有文件 (*.*)".into(),pattern:"*".into()}],0));
+    }
+    let count = send(window, CB_GETCOUNT, 0, 0).filter(|n| (1..=256).contains(n))?;
+    let mut result = Vec::with_capacity(count);
+    let mut value = vec![0u16;4096];
+    // Never compact a partially read combo: returning a shifted index can
+    // select a different Excel converter. Keep the native dialog instead.
+    for index in 0..count {
+        let len = send(window, CB_GETLBTEXTLEN, index, 0).filter(|len|*len < value.len())?;
+        let read = send(window, CB_GETLBTEXT, index, value.as_mut_ptr() as isize)?;
+        if read != len { return None; }
+        let label = String::from_utf16_lossy(&value[..len]);
+        let pattern = if excel {excel::filter_pattern(&label)} else {pattern(&label)};
+        result.push(FileType{pattern,label});
+    }
+    let index=send(window,CB_GETCURSEL,0,0).filter(|i|*i<count)?;
+    (send(window,CB_GETCOUNT,0,0)==Some(count)).then_some((result,index))
 }
 fn multiple(automation:&IUIAutomation,dialog:HWND)->Option<bool>{
     let root=unsafe{automation.ElementFromHandle(dialog)}.ok()?;
@@ -212,7 +244,7 @@ impl StableContract{
     }
     fn reset(&mut self){self.observed=None;}
 }
-struct Session{source:guard::Identity,name:HWND,types:HWND,kind:SelectionKind,multiple:bool,accept:String,token:u64,picker:Option<isize>,guard:Option<guard::Guard>,early:Option<watcher::Claim>,worker:Option<JoinHandle<()>>,fallback:bool}
+struct Session{excel:bool,source:guard::Identity,name:HWND,types:HWND,kind:SelectionKind,multiple:bool,accept:String,token:u64,picker:Option<isize>,guard:Option<guard::Guard>,early:Option<watcher::Claim>,worker:Option<JoinHandle<()>>,fallback:bool}
 struct PendingReturn{outcome:Outcome,started:Instant,reported_wait:bool,folder_navigation:Option<PathBuf>}
 // A browser can leave its native dialog open while it validates a directory,
 // or show its own modal prompt. Never keep that UI masked indefinitely and
@@ -281,13 +313,22 @@ impl Session{
                 ensure!(actual.name==self.name&&accept.as_deref()==Some(self.accept.as_str()),"文件选择窗口已改变");
                 let automation=dialog_automation().context("无法确认原窗口的选择模式")?;
                 ensure!(dialog_kind(self.source.hwnd(),&actual,Some(&automation))==Some(self.kind),"原窗口的文件或文件夹选择模式已改变");
+                if self.excel {
+                    ensure!(excel::supported_controls(self.source.hwnd(),&actual,self.kind)
+                        && actual.types==self.types, "Excel 打开窗口已改变，请返回原窗口");
+                }
+                if !self.types.is_invalid() {
+                    ensure!(actual.types==self.types && send(self.types,CB_GETCOUNT,0,0)
+                        .is_some_and(|n|n<=256 && filter<n), "原窗口文件类型已改变");
+                }
                 if !self.types.0.is_null() && self.types == actual.types
                     && send(self.types, CB_GETCURSEL, 0, 0) != Some(filter) {
-                    send(self.types,CB_SETCURSEL,filter,0).context("文件类型切换失败")?;
+                    ensure!(send(self.types,CB_SETCURSEL,filter,0)==Some(filter), "文件类型切换失败");
                     let owner=unsafe{GetParent(self.types)}.context("文件类型控件父窗口不可用")?;
                     send(owner,WM_COMMAND,1136|((CBN_SELCHANGE as usize)<<16),self.types.0 as isize).context("文件类型通知失败")?;
                     send(owner,WM_COMMAND,1136|((CBN_SELENDOK as usize)<<16),self.types.0 as isize).context("文件类型确认失败")?;
                     send(owner,WM_COMMAND,1136|((CBN_CLOSEUP as usize)<<16),self.types.0 as isize).context("文件类型收尾失败")?;
+                    ensure!(send(self.types,CB_GETCURSEL,0,0)==Some(filter),"原程序没有接受文件类型");
                     #[cfg(test)]eprintln!("filter owner={} control_id={} selected={:?}",class(owner),unsafe{GetDlgCtrlID(self.types)},send(self.types,CB_GETCURSEL,0,0));
                 }
                 let current_folder=self.kind.folders()&&paths.len()==1&&same_folder(text(actual.address).and_then(|value|initial_location(&value)),&paths[0]);
@@ -312,8 +353,8 @@ impl Bridge{
 impl Drop for Bridge{fn drop(&mut self){self.stop.store(true,Ordering::Release);if self.worker.as_ref().is_some_and(JoinHandle::is_finished){if let Some(worker)=self.worker.take(){let _=worker.join();}}}}
 fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
     use windows::Win32::{Foundation::{CloseHandle,GetLastError,ERROR_ALREADY_EXISTS},System::Threading::CreateMutexW};
-    let mutex=unsafe{CreateMutexW(None,false,w!("Local\\ZSDesk.CommonFilePicker"))}?;let existing=unsafe{GetLastError()}==ERROR_ALREADY_EXISTS;
-    struct Owned(windows::Win32::Foundation::HANDLE);impl Drop for Owned{fn drop(&mut self){let _=unsafe{CloseHandle(self.0)};}}let _owned=Owned(mutex);if existing{return Ok(());}
+    struct Owned(windows::Win32::Foundation::HANDLE);impl Drop for Owned{fn drop(&mut self){let _=unsafe{CloseHandle(self.0)};}}
+    let mut owner:Option<Owned>=None;
     unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.ok()?;struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}let _apartment=Apartment;
     struct ActiveDialogs;impl Drop for ActiveDialogs{fn drop(&mut self){DIALOG_BUSY.store(false,std::sync::atomic::Ordering::Release);}}let _busy=ActiveDialogs;
     let mut automation:Option<IUIAutomation>=None;
@@ -324,13 +365,26 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
     let mut preserved_native=0u64;let mut last_preservation=None::<&'static str>;
     while !stop.load(Ordering::Acquire){
         if refresh.elapsed()>=Duration::from_secs(1){
-            if let Ok(session)=crate::storage::load(profile){ enabled=session.ui.file_dialog_takeover; }
+            let requested=crate::quick_search::dialog_enabled(profile);
+            // An Explorer-only resident must not claim the file dialog watcher,
+            // or prevent another enabled profile from handling Open dialogs.
+            if requested && owner.is_none() && sessions.is_empty() {
+                let mutex=unsafe{CreateMutexW(None,false,w!("Local\\ZSDesk.CommonFilePicker"))}?;
+                let existing=unsafe{GetLastError()}==ERROR_ALREADY_EXISTS;
+                let handle=Owned(mutex);
+                if !existing {owner=Some(handle);}
+            }
+            enabled=requested && owner.is_some();
             refresh=Instant::now();
             if watcher.as_mut().is_some_and(watcher::Connection::exited){watcher.take();preparing.clear();}
             if enabled&&watcher.is_none(){match watcher::Connection::spawn(){Ok(value)=>watcher=Some(value),Err(error)=>last_error=Some(error.to_string())}}
             if let Some(watcher)=&watcher{let _=watcher.enable(enabled);let _=watcher.heartbeat();}
             if enabled&&automation.is_none(){match dialog_automation(){Ok(value)=>automation=Some(value),Err(error)=>last_error=Some(error.to_string())}}
-            if !enabled{automation=None;preparing.clear();contracts.clear();}
+            if !enabled {
+                automation=None;preparing.clear();contracts.clear();
+                watcher.take();
+                owner.take();
+            }
         }
         for event in rx.try_iter(){match event{
             Event::Ready{token,window}=>if let Some(session)=sessions.iter_mut().find(|session|session.token==token){
@@ -343,7 +397,10 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                         session.close_picker();
                         continue;
                     }
-                    match capabilities::inspect(dialog,&part,session.kind,automation.as_ref()){
+                    if session.excel && !excel::supported_controls(dialog,&part,session.kind) {
+                        session.close_picker();continue;
+                    }
+                    match capabilities::inspect(dialog,&part,session.kind,automation.as_ref(),session.excel){
                         // The contract was fully inspected before the picker
                         // started. A momentarily unreadable tree is not a new
                         // caller contract; only definite extra actions are.
@@ -351,6 +408,9 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                         Err(reason)=>{session.close_picker();preserved_native+=1;last_preservation=Some(reason.key());last_kind=Some("native");last_confirmation=None;continue;}
                         Ok(true)=>{if !crate::window::picker::native_reply(window,token,NativeReply::MobileUpload){session.close_picker();continue;}}
                         Ok(false)=>{}
+                    }
+                    if session.excel && !crate::window::picker::native_reply(window,token,NativeReply::ExcelOptions) {
+                        session.close_picker();continue;
                     }
                     let before=unsafe{GetForegroundWindow()};
                     let mut previous_pid=0;
@@ -488,7 +548,8 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                     if !entry.observe(contract,Instant::now()){index+=1;continue;}
                     // The confirmation buttons can join the automation tree after the
                     // filename edit and Shell view. Inspect the settled controls.
-                    if let Err(reason)=capabilities::inspect(dialog,&part,kind,automation.as_ref()){
+                    let excel=excel::is_open_dialog(dialog,&part,kind);
+                    if let Err(reason)=capabilities::inspect(dialog,&part,kind,automation.as_ref(),excel){
                         if inspection_retry(reason,first_probe,Instant::now()) {
                             trace(format!("TRACE inspect-retry token={token}"));
                             index+=1;continue;
@@ -496,11 +557,15 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                         contracts.remove(&token);drop(preparing.remove(index));
                         preserved_native+=1;last_preservation=Some(reason.key());last_kind=Some("native");last_confirmation=None;continue;
                     }
+                    let Some((types,filter))=types(file_types,excel) else {
+                        contracts.remove(&token);drop(preparing.remove(index));
+                        preserved_native+=1;last_preservation=Some("file-types-unavailable");last_kind=Some("native");last_confirmation=None;continue;
+                    };
                     if !preparing[index].active() || preparing[index].launching().is_err() {
                         drop(preparing.remove(index)); contracts.remove(&token); continue;
                     }
                     trace(format!("TRACE start-picker token={token}"));
-                    contracts.remove(&token);let early=preparing.remove(index);let(types,filter)=types(file_types);
+                    contracts.remove(&token);let early=preparing.remove(index);
                     let initial_name=if kind.folders(){String::new()}else{text(part.name).filter(|name|!name.contains(['*','?'])).unwrap_or_default()};
                     let owner=unsafe {GetWindow(dialog,GW_OWNER)}.ok().and_then(|window|{
                         let mut pid=0;unsafe{GetWindowThreadProcessId(window,Some(&mut pid));}
@@ -514,7 +579,7 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                         let _=report.send(Event::Finished{token,result});
                     })?;
                     last_kind=Some(if kind.folders(){"folder"}else{"file"});last_confirmation=None;
-                    sessions.push(Session{source,name:part.name,types:file_types,kind,multiple,accept,token,picker:None,guard:None,early:Some(early),worker:Some(worker),fallback:false});
+                    sessions.push(Session{excel,source,name:part.name,types:file_types,kind,multiple,accept,token,picker:None,guard:None,early:Some(early),worker:Some(worker),fallback:false});
                 }else{trace(format!("TRACE no-initial-location token={token}"));entry.reset();index+=1;}
             }
         }
@@ -637,5 +702,14 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
         for label in ["文件名：","File name:","选择文件夹上传"]{assert!(!directory_label(label));}
     }
     #[test]fn filter_labels_preserve_masks_and_default_to_all(){assert_eq!(pattern("文本文件 (*.txt;*.log)"),"*.txt;*.log");assert_eq!(pattern("文档（*.docx）"),"*.docx");assert_eq!(pattern("Files"),"*");}
+    #[test]
+    fn image_filter_accepts_display_separators_and_preserves_real_spaces() {
+        for label in ["图片文件 (*.png *.jpg *.jpeg *.bmp)", "图片（*.png； *.jpg、*.jpeg，*.bmp）",
+            "*.png; *.jpg;*.jpeg;*.bmp", "Images (common) (*.png\u{a0}*.jpg\t*.jpeg *.bmp)"] {
+            assert_eq!(pattern(label), "*.png;*.jpg;*.jpeg;*.bmp");
+        }
+        assert_eq!(pattern("Reports (My report *.xlsx;my file ?.txt)"), "My report *.xlsx;my file ?.txt");
+        assert_eq!(pattern("所有文件 (*.*)"), "*.*");
+    }
     #[test]fn initial_location_preserves_unc_and_chinese_paths(){use zsdesk_core::model::explorer::ShellLocation;assert_eq!(initial_location(r"地址: E:\中文 资料"),Some(ShellLocation::Path(r"E:\中文 资料".into())));assert_eq!(initial_location(r"Address: \\server\share"),Some(ShellLocation::Path(r"\\server\share".into())));}
 }

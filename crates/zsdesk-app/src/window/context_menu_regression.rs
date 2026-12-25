@@ -151,6 +151,19 @@ fn native_first_right_click_selects_row_and_opens_one_menu() -> Result<()> {
             let mut click = click::RowClick::default();
             let mut event = MSG { hwnd: list, message: WM_RBUTTONDOWN, wParam: WPARAM(2), pt, ..Default::default() };
             ensure!(click.observe_legacy(runner.hwnd, &event, &runner.slot, true), "unselected row was missed");
+            ensure!(runner.slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().status().selected == 0,
+                "right-down changed selection before the Shell could start a drag");
+            let mut moved=event;
+            moved.message=WM_MOUSEMOVE;
+            moved.pt.x+=70;
+            click.observe_legacy(runner.hwnd,&moved,&runner.slot,true);
+            moved.message=WM_RBUTTONUP;
+            moved.wParam=WPARAM(0);
+            moved.pt=pt;
+            click.observe_legacy(runner.hwnd,&moved,&runner.slot,true);
+            click::poll_for(runner.hwnd,runner.hwnd);
+            ensure!(!context_menu::request_active(runner.hwnd),"drag returning to its origin opened a menu");
+            ensure!(click.observe_legacy(runner.hwnd, &event, &runner.slot, true), "second press was missed");
             event.message = WM_RBUTTONUP;
             event.wParam = WPARAM(0);
             click.observe_legacy(runner.hwnd, &event, &runner.slot, true);
@@ -487,7 +500,8 @@ fn large_folder_rename_reveals_sorted_file_and_directory() -> Result<()> {
 #[ignore="Exercises tab menus and empty-strip closure on an unswitched private desktop"]
 fn tab_menu_and_empty_strip_have_distinct_right_clicks()->Result<()>{
     use zsdesk_core::model::explorer::TabPlacement;
-    let out=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("test output")?);
+    let out=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("test output")?)
+        .join(format!("strip-{}",std::process::id()));
     let name=wide(&format!("ZSDesk.TabRight.{}",std::process::id()));
     let desktop=unsafe{CreateDesktopW(name.as_ptr(),std::ptr::null(),std::ptr::null(),0,0x000f00ff,std::ptr::null())};
     ensure!(!desktop.is_null(),"private desktop");let handle=desktop as usize;
@@ -535,6 +549,45 @@ fn tab_menu_and_empty_strip_have_distinct_right_clicks()->Result<()>{
             click(tab)?;observer.join().map_err(|_|anyhow::anyhow!("menu observation failed"))??;
             {let slot=runner.slot.borrow();let state=slot.as_ref().unwrap();
                 ensure!(state.session.tabs.len()==3&&state.session.active_tab().id==1&&state.session.tabs[1].locked,"menu command targeted wrong tab: {placement:?}");
+            }
+            {
+                let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+                if state.session.ui.right_click_empty_strip_close_tab {
+                    state.apply_interface_choice("right-click-empty-strip-close-tab");
+                }
+                ensure!(!state.session.ui.right_click_empty_strip_close_tab,"blank gesture not disabled");
+            }
+            let observer=thread::spawn(move||->Result<()>{
+                ensure!(unsafe{SetThreadDesktop(handle as *mut c_void)}!=0,"observe system menu");
+                let owner=HWND(owner as *mut _);
+                let deadline=Instant::now()+Duration::from_secs(4);
+                loop{
+                    if let Ok(menu)=unsafe{FindWindowExW(None,None,windows::core::w!("#32768"),None)}{
+                        if unsafe{IsWindowVisible(menu)}.as_bool(){
+                            let popup=HMENU(unsafe{SendMessageW(menu,0x01e1,None,None)}.0 as *mut _);
+                            let system=[SC_CLOSE,SC_MINIMIZE,SC_MAXIMIZE,SC_RESTORE].iter().all(|cmd|
+                                unsafe{GetMenuState(popup,*cmd,MF_BYCOMMAND)}!=u32::MAX);
+                            unsafe{PostMessageW(Some(menu),WM_KEYDOWN,WPARAM(VK_ESCAPE.0 as usize),LPARAM(1))}?;
+                            ensure!(system,"blank strip did not open the window menu");
+                            return Ok(());
+                        }
+                    }
+                    if Instant::now()>=deadline{
+                        let _=unsafe{PostMessageW(Some(owner),WM_CANCELMODE,WPARAM(0),LPARAM(0))};
+                        anyhow::bail!("no system menu on empty strip");
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            });
+            click(blank)?;pump(120);
+            observer.join().map_err(|_|anyhow::anyhow!("window menu observer failed"))??;
+            {
+                let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+                ensure!(state.session.tabs.len()==3 && state.session.active_tab().id==1,
+                    "disabled blank click closed a tab: {placement:?}");
+                ensure!(!storage::load(&state.config_path)?.ui.right_click_empty_strip_close_tab);
+                state.apply_interface_choice("right-click-empty-strip-close-tab");
+                ensure!(state.session.ui.right_click_empty_strip_close_tab && !state.session.ui.right_click_close_tab);
             }
             click(blank)?;pump(40);
             {let slot=runner.slot.borrow();let state=slot.as_ref().unwrap();
